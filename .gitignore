@@ -30,3 +30,5 @@ bags/
 # Git repository backups
 **/.git_backup
 ouster_calib.pcap
+src/hku-fastlio.zip
+src/liorf.zip
