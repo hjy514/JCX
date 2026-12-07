@@ -1,0 +1,40 @@
+<launch>
+  <!--
+    独立只读监控界面。
+    本 launch 不启动 CAN 接收、解析或发送节点，
+    应在 can3_can4.launch 或等效节点已经运行时另行启动。
+  -->
+  <arg name="can3_raw_topic" default="/can/can_vcu_3/raw"/>
+  <arg name="can4_raw_topic" default="/can/can_back_4/raw"/>
+  <arg name="vehicle_state_topic" default="/vehicle/state"/>
+  <arg name="articulation_angle_topic" default="/vehicle/steering/articulation_angle"/>
+  <arg name="drive_feedback_topic" default="/vehicle/drive_control/feedback"/>
+  <arg name="drive_status_topic" default="/vehicle/drive_control/status"/>
+  <arg name="drive_command_topic" default="/vehicle/drive_command/selected"/>
+  <arg name="motion_control_status_topic" default="/vehicle/motion_control/status"/>
+  <arg name="command_source_topic" default="/vehicle/drive_command_mux/active_source"/>
+
+  <node pkg="vehicle_can"
+        type="vehicle_monitor_ui"
+        name="vehicle_monitor_ui"
+        output="screen"
+        respawn="false">
+    <param name="can3_raw_topic" value="$(arg can3_raw_topic)"/>
+    <param name="can4_raw_topic" value="$(arg can4_raw_topic)"/>
+    <param name="vehicle_state_topic" value="$(arg vehicle_state_topic)"/>
+    <param name="articulation_angle_topic" value="$(arg articulation_angle_topic)"/>
+    <param name="drive_feedback_topic" value="$(arg drive_feedback_topic)"/>
+    <param name="drive_status_topic" value="$(arg drive_status_topic)"/>
+    <param name="drive_command_topic" value="$(arg drive_command_topic)"/>
+    <param name="motion_control_status_topic" value="$(arg motion_control_status_topic)"/>
+    <param name="command_source_topic" value="$(arg command_source_topic)"/>
+    <param name="refresh_ms" value="100"/>
+    <param name="can_timeout_sec" value="0.5"/>
+    <param name="state_timeout_sec" value="0.5"/>
+    <param name="articulation_timeout_sec" value="0.5"/>
+    <param name="feedback_timeout_sec" value="0.35"/>
+    <param name="status_timeout_sec" value="0.5"/>
+    <param name="command_timeout_sec" value="0.3"/>
+    <param name="motion_control_timeout_sec" value="0.3"/>
+  </node>
+</launch>

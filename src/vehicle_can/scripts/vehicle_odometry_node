@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Build planar vehicle odometry from signed CAN speed and Ouster IMU yaw rate."""
+
+import math
+import threading
+
+import rospy
+import tf2_ros
+from geometry_msgs.msg import TransformStamped, TwistWithCovarianceStamped
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu
+from std_msgs.msg import Bool
+from std_srvs.srv import Empty, EmptyResponse
+from tf.transformations import quaternion_from_euler
+
+from vehicle_can.motion import PlanarIntegrator
+from vehicle_can.imu_rotation import rotate_angular_velocity
+
+
+class VehicleOdometryNode:
+    """Integrate base_link forward speed and IMU yaw rate in vehicle_odom."""
+
+    AXES = {"x": 0, "y": 1, "z": 2}
+
+    def __init__(self):
+        self._twist_topic = rospy.get_param(
+            "~twist_topic", "/vehicle/signed_twist"
+        )
+        self._imu_topic = rospy.get_param("~imu_topic", "/front/ouster/imu")
+        self._odom_topic = rospy.get_param(
+            "~odom_topic", "/vehicle/odometry"
+        )
+        self._valid_topic = rospy.get_param(
+            "~valid_topic", "/vehicle/odometry_valid"
+        )
+        self._odom_frame = rospy.get_param("~odom_frame", "vehicle_odom")
+        self._base_frame = rospy.get_param("~base_frame", "base_link")
+        self._publish_tf = bool(rospy.get_param("~publish_tf", True))
+
+        self._speed_timeout = float(rospy.get_param("~speed_timeout", 0.2))
+        self._future_tolerance = float(
+            rospy.get_param("~future_tolerance", 0.1)
+        )
+        self._max_dt = float(rospy.get_param("~max_dt", 0.2))
+        self._max_speed = float(rospy.get_param("~max_speed_mps", 30.0))
+        self._yaw_rate_axis = str(
+            rospy.get_param("~yaw_rate_axis", "z")
+        ).lower()
+        self._yaw_rate_sign = float(rospy.get_param("~yaw_rate_sign", 1.0))
+        self._default_speed_variance = float(
+            rospy.get_param("~default_speed_variance", 0.25)
+        )
+        self._default_yaw_rate_variance = float(
+            rospy.get_param("~default_yaw_rate_variance", 0.01)
+        )
+        self._initial_position_variance = float(
+            rospy.get_param("~initial_position_variance", 0.01)
+        )
+        self._initial_yaw_variance = float(
+            rospy.get_param("~initial_yaw_variance", 0.01)
+        )
+        self._invalid_twist_variance = float(
+            rospy.get_param("~invalid_twist_variance", 1000000.0)
+        )
+
+        self._validate_parameters()
+        self._lock = threading.Lock()
+        self._integrator = PlanarIntegrator()
+        self._latest_speed = None
+        self._last_imu_stamp = None
+        self._position_variance = self._initial_position_variance
+        self._yaw_variance = self._initial_yaw_variance
+
+        self._odom_pub = rospy.Publisher(
+            self._odom_topic, Odometry, queue_size=20
+        )
+        self._valid_pub = rospy.Publisher(
+            self._valid_topic, Bool, queue_size=20
+        )
+        self._tf_broadcaster = tf2_ros.TransformBroadcaster()
+        self._tf_buffer = tf2_ros.Buffer()
+        self._tf_listener = tf2_ros.TransformListener(self._tf_buffer)
+        rospy.Subscriber(
+            self._twist_topic,
+            TwistWithCovarianceStamped,
+            self._on_twist,
+            queue_size=100,
+        )
+        rospy.Subscriber(
+            self._imu_topic, Imu, self._on_imu, queue_size=200
+        )
+        rospy.Service("~reset", Empty, self._on_reset)
+
+        rospy.loginfo(
+            "Vehicle odometry: %s + %s -> %s (%s -> %s)",
+            self._twist_topic,
+            self._imu_topic,
+            self._odom_topic,
+            self._odom_frame,
+            self._base_frame,
+        )
+
+    def _validate_parameters(self):
+        if self._yaw_rate_axis not in self.AXES:
+            raise ValueError("~yaw_rate_axis must be x, y, or z")
+        for name, value in (
+            ("speed_timeout", self._speed_timeout),
+            ("future_tolerance", self._future_tolerance),
+            ("max_dt", self._max_dt),
+            ("max_speed_mps", self._max_speed),
+        ):
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError("~{} must be positive and finite".format(name))
+        if not math.isfinite(self._yaw_rate_sign) or self._yaw_rate_sign == 0.0:
+            raise ValueError("~yaw_rate_sign must be finite and non-zero")
+
+    @staticmethod
+    def _message_stamp(header):
+        return header.stamp if header.stamp != rospy.Time() else rospy.Time.now()
+
+    @staticmethod
+    def _usable_variance(value, fallback):
+        return (
+            float(value)
+            if math.isfinite(value) and value >= 0.0
+            else float(fallback)
+        )
+
+    def _on_twist(self, message):
+        speed = float(message.twist.twist.linear.x)
+        if not math.isfinite(speed) or abs(speed) > self._max_speed:
+            rospy.logwarn_throttle(
+                2.0, "Rejected invalid vehicle speed: %.3f m/s", speed
+            )
+            return
+        stamp = self._message_stamp(message.header)
+        variance = self._usable_variance(
+            message.twist.covariance[0], self._default_speed_variance
+        )
+        with self._lock:
+            self._latest_speed = (speed, stamp, variance)
+
+    def _speed_at(self, stamp):
+        if self._latest_speed is None:
+            return 0.0, self._invalid_twist_variance, False
+        speed, speed_stamp, variance = self._latest_speed
+        age = (stamp - speed_stamp).to_sec()
+        valid = -self._future_tolerance <= age <= self._speed_timeout
+        if not valid:
+            return 0.0, self._invalid_twist_variance, False
+        return speed, variance, True
+
+    def _imu_yaw_rate(self, message):
+        values = (
+            message.angular_velocity.x,
+            message.angular_velocity.y,
+            message.angular_velocity.z,
+        )
+        yaw_rate = float(values[self.AXES[self._yaw_rate_axis]])
+        yaw_rate *= self._yaw_rate_sign
+        if not math.isfinite(yaw_rate):
+            raise ValueError("IMU yaw rate is not finite")
+        return yaw_rate
+
+    def _imu_yaw_variance(self, message):
+        if message.angular_velocity_covariance[0] == -1:
+            return self._default_yaw_rate_variance
+        index = self.AXES[self._yaw_rate_axis]
+        covariance_index = index * 3 + index
+        return self._usable_variance(
+            message.angular_velocity_covariance[covariance_index],
+            self._default_yaw_rate_variance,
+        )
+
+    def _on_imu(self, message):
+        stamp = self._message_stamp(message.header)
+        if not message.header.frame_id:
+            rospy.logwarn_throttle(2.0, "Ignoring IMU with empty frame_id")
+            with self._lock:
+                self._last_imu_stamp = None
+            return
+        if message.header.frame_id != self._base_frame:
+            try:
+                transform = self._tf_buffer.lookup_transform(
+                    self._base_frame, message.header.frame_id,
+                    message.header.stamp, rospy.Duration(0.0),
+                )
+                message = rotate_angular_velocity(
+                    message, transform.transform.rotation
+                )
+            except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                    tf2_ros.ExtrapolationException, ValueError) as error:
+                rospy.logwarn_throttle(
+                    2.0, "Cannot transform IMU to %s: %s",
+                    self._base_frame, error,
+                )
+                # Do not integrate across a period with missing transforms.
+                with self._lock:
+                    self._last_imu_stamp = None
+                return
+        try:
+            yaw_rate = self._imu_yaw_rate(message)
+        except ValueError as error:
+            rospy.logwarn_throttle(2.0, "%s", error)
+            return
+
+        with self._lock:
+            speed, speed_variance, speed_valid = self._speed_at(stamp)
+            integration_valid = speed_valid
+            if self._last_imu_stamp is None:
+                self._last_imu_stamp = stamp
+            else:
+                dt = (stamp - self._last_imu_stamp).to_sec()
+                self._last_imu_stamp = stamp
+                if dt <= 0.0:
+                    rospy.logwarn_throttle(
+                        2.0, "Ignored non-increasing IMU timestamp"
+                    )
+                    return
+                if dt > self._max_dt:
+                    integration_valid = False
+                    rospy.logwarn_throttle(
+                        2.0,
+                        "IMU gap %.3f s exceeds max_dt %.3f s; integration skipped",
+                        dt,
+                        self._max_dt,
+                    )
+                elif speed_valid:
+                    self._integrator.step(speed, yaw_rate, dt)
+                    yaw_variance = self._imu_yaw_variance(message)
+                    self._position_variance += speed_variance * dt * dt
+                    self._yaw_variance += yaw_variance * dt * dt
+
+            self._publish(
+                stamp,
+                speed if integration_valid else 0.0,
+                yaw_rate if integration_valid else 0.0,
+                speed_variance if integration_valid else self._invalid_twist_variance,
+                self._imu_yaw_variance(message),
+                integration_valid,
+            )
+
+    def _publish(
+        self,
+        stamp,
+        speed,
+        yaw_rate,
+        speed_variance,
+        yaw_rate_variance,
+        valid,
+    ):
+        pose = self._integrator.pose
+        quaternion = quaternion_from_euler(0.0, 0.0, pose.yaw)
+
+        odometry = Odometry()
+        odometry.header.stamp = stamp
+        odometry.header.frame_id = self._odom_frame
+        odometry.child_frame_id = self._base_frame
+        odometry.pose.pose.position.x = pose.x
+        odometry.pose.pose.position.y = pose.y
+        odometry.pose.pose.orientation.x = quaternion[0]
+        odometry.pose.pose.orientation.y = quaternion[1]
+        odometry.pose.pose.orientation.z = quaternion[2]
+        odometry.pose.pose.orientation.w = quaternion[3]
+        odometry.twist.twist.linear.x = speed
+        odometry.twist.twist.angular.z = yaw_rate
+
+        odometry.pose.covariance[0] = self._position_variance
+        odometry.pose.covariance[7] = self._position_variance
+        odometry.pose.covariance[14] = self._invalid_twist_variance
+        odometry.pose.covariance[21] = self._invalid_twist_variance
+        odometry.pose.covariance[28] = self._invalid_twist_variance
+        odometry.pose.covariance[35] = self._yaw_variance
+        odometry.twist.covariance[0] = speed_variance
+        odometry.twist.covariance[7] = self._invalid_twist_variance
+        odometry.twist.covariance[14] = self._invalid_twist_variance
+        odometry.twist.covariance[21] = self._invalid_twist_variance
+        odometry.twist.covariance[28] = self._invalid_twist_variance
+        odometry.twist.covariance[35] = yaw_rate_variance
+        self._odom_pub.publish(odometry)
+        self._valid_pub.publish(Bool(data=valid))
+
+        if self._publish_tf:
+            transform = TransformStamped()
+            transform.header = odometry.header
+            transform.child_frame_id = self._base_frame
+            transform.transform.translation.x = pose.x
+            transform.transform.translation.y = pose.y
+            transform.transform.rotation = odometry.pose.pose.orientation
+            self._tf_broadcaster.sendTransform(transform)
+
+    def _on_reset(self, _request):
+        with self._lock:
+            self._integrator.reset()
+            self._last_imu_stamp = None
+            self._position_variance = self._initial_position_variance
+            self._yaw_variance = self._initial_yaw_variance
+        rospy.loginfo("Vehicle odometry reset to x=0, y=0, yaw=0")
+        return EmptyResponse()
+
+
+if __name__ == "__main__":
+    rospy.init_node("vehicle_odometry_node")
+    try:
+        VehicleOdometryNode()
+        rospy.spin()
+    except (KeyError, ValueError) as error:
+        rospy.logfatal("Cannot start vehicle odometry: %s", error)
+        raise SystemExit(1)

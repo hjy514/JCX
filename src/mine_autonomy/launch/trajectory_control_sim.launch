@@ -1,0 +1,17 @@
+<launch>
+  <!-- 只启动虚拟 CAN 和 dry-run 发送节点，不打开任何 SocketCAN 设备。 -->
+  <arg name="enable_ui" default="false"/>
+  <arg name="route_file" default="$(find mine_autonomy)/config/routes/demo_s_route.yaml"/>
+  <arg name="control_config" default="$(find mine_autonomy)/config/trajectory_control.yaml"/>
+
+  <include file="$(find vehicle_can)/launch/virtual_vehicle_test.launch">
+    <arg name="enable_ui" value="$(arg enable_ui)"/>
+    <!-- 底层速度控制保持实车用 5% 油门上限；只放大仿真模型的响应。 -->
+    <arg name="virtual_max_speed_kph" value="40.0"/>
+  </include>
+
+  <include file="$(find mine_autonomy)/launch/trajectory_control.launch">
+    <arg name="route_file" value="$(arg route_file)"/>
+    <arg name="control_config" value="$(arg control_config)"/>
+  </include>
+</launch>

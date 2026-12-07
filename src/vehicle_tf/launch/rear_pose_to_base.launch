@@ -1,0 +1,23 @@
+<launch>
+  <arg name="input_topic" default="/localization/rear/odom"/>
+  <arg name="rear_frame" default="rear_os_sensor"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="world_frame" default="map"/>
+  <arg name="vehicle_odom_frame" default="vehicle_odom"/>
+  <arg name="use_vehicle_odom" default="false"/>
+  <arg name="strict_child_frame" default="true"/>
+  <arg name="use_source_covariance" default="true"/>
+  <arg name="initialpose_output_topic" default=""/>
+  <node pkg="vehicle_tf" type="rear_pose_to_base_node" name="rear_pose_to_base"
+        output="screen" required="true">
+    <param name="input_topic" value="$(arg input_topic)"/>
+    <param name="rear_frame" value="$(arg rear_frame)"/>
+    <param name="base_frame" value="$(arg base_frame)"/>
+    <param name="world_frame" value="$(arg world_frame)"/>
+    <param name="vehicle_odom_frame" value="$(arg vehicle_odom_frame)"/>
+    <param name="use_vehicle_odom" value="$(arg use_vehicle_odom)"/>
+    <param name="strict_child_frame" value="$(arg strict_child_frame)"/>
+    <param name="use_source_covariance" value="$(arg use_source_covariance)"/>
+    <param name="initialpose_output_topic" value="$(arg initialpose_output_topic)"/>
+  </node>
+</launch>

@@ -1,0 +1,10 @@
+FAST_LIO    建图算法        livox_ros_driver   依赖的一个包
+liorf       建图算法
+ouster-ros  雷达驱动
+
+
+以下是定位模块
+hdl_global_localization（全局重定位/给初始位姿用）
+fast_gicp（GICP 配准，带子模块，要 --recursive）
+hdl_localization（主程序）
+ndt_omp（多线程 NDT 配准，核心）

@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Report simulated sensor/CAN/TF readiness and aligned pose error."""
+import argparse
+from collections import deque
+import json
+import os
+import threading
+import time
+
+import numpy as np
+import rospy
+import tf2_ros
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2, Imu
+from std_msgs.msg import String
+from vehicle_can.msg import VehicleState, DriveControlStatus, MotionControlStatus, DriveControlFeedback
+from vehicle_tf.pose_math import pose_matrix, inverse_rigid
+
+
+class Check:
+    def __init__(self):
+        self.mode = rospy.get_param("~mode", "sensors")
+        if self.mode not in ("sensors", "mapping", "localization"):
+            raise ValueError("mode must be sensors, mapping or localization")
+        if self.mode == "localization" and not os.path.isfile(rospy.get_param("~map_file", "")):
+            raise ValueError("localization requires map_file:= an existing GlobalMap.pcd")
+        self.lock = threading.RLock()
+        self.values, self.counts = {}, {}
+        self.truth = deque(maxlen=1000)
+        self.alignment = None
+        self.error = None
+        self.buffer = tf2_ros.Buffer()
+        self.listener = tf2_ros.TransformListener(self.buffer)
+        self.publisher = rospy.Publisher("/simulation/status", String, queue_size=1, latch=True)
+        self.subscribers = []
+        for name, topic, kind in (
+            ("front_cloud", "/front/ouster/points", PointCloud2),
+            ("rear_cloud", "/rear/ouster/points", PointCloud2),
+            ("front_imu", "/front/ouster/imu", Imu), ("rear_imu", "/rear/ouster/imu", Imu),
+            ("vehicle_state", "/vehicle/state", VehicleState),
+            ("drive_status", "/vehicle/drive_control/status", DriveControlStatus),
+            ("motion_status", "/vehicle/motion_control/status", MotionControlStatus),
+            ("control_feedback", "/vehicle/drive_control/feedback", DriveControlFeedback),
+        ):
+            self.subscribers.append(rospy.Subscriber(topic, kind,
+                lambda message, key=name: self.receive(key, message), queue_size=20))
+        self.subscribers.append(rospy.Subscriber("/simulation/ground_truth/base", Odometry,
+                                                  self.on_truth, queue_size=100))
+        self.subscribers.append(rospy.Subscriber("/localization/odometry", Odometry,
+                                                  self.on_estimate, queue_size=20))
+        if self.mode == "localization":
+            from hdl_localization.msg import ScanMatchingStatus
+            self.subscribers.append(rospy.Subscriber("/status", ScanMatchingStatus,
+                lambda message: self.receive("registration", message), queue_size=10))
+        self.timer = rospy.Timer(rospy.Duration(1), self.publish)
+
+    def receive(self, key, message):
+        with self.lock:
+            self.values[key] = message
+            self.counts[key] = self.counts.get(key, 0) + 1
+
+    def on_truth(self, message):
+        with self.lock:
+            self.truth.append(message)
+
+    def on_estimate(self, message):
+        with self.lock:
+            if not self.truth:
+                return
+            truth = min(self.truth, key=lambda v: abs((v.header.stamp-message.header.stamp).to_sec()))
+            if abs((truth.header.stamp-message.header.stamp).to_sec()) > .03:
+                return
+            expected = pose_matrix(truth.pose.pose.position, truth.pose.pose.orientation)
+            actual = pose_matrix(message.pose.pose.position, message.pose.pose.orientation)
+            if self.alignment is None:
+                self.alignment = actual.dot(inverse_rigid(expected))
+            self.error = float(np.linalg.norm(actual[:3, 3] - self.alignment.dot(expected)[:3, 3]))
+
+    def report(self):
+        with self.lock:
+            checks = {}
+            for key, frame in (("front_cloud", "front_os_sensor"), ("rear_cloud", "rear_os_sensor")):
+                message = self.values.get(key)
+                names = {field.name for field in message.fields} if message else set()
+                checks[key] = bool(message and message.width > 0 and message.header.frame_id == frame
+                                   and {"x", "y", "z", "intensity", "ring", "t", "range"} <= names)
+            for key, frame in (("front_imu", "front_os_imu"), ("rear_imu", "rear_os_imu")):
+                value = self.values.get(key)
+                checks[key] = bool(value and value.header.frame_id == frame)
+            value = self.values.get("vehicle_state")
+            checks["can_feedback"] = bool(value and value.speed_valid and value.articulation_angle_valid)
+            value = self.values.get("drive_status")
+            checks["dry_run_sender"] = bool(value and value.dry_run)
+            checks["motion_controller_running"] = "motion_status" in self.values
+            value = self.values.get("control_feedback")
+            checks["control_feedback_decoded"] = bool(value and value.all_valid)
+            checks["articulated_tf"] = self.buffer.can_transform("base_link", "rear_os_sensor", rospy.Time())
+            checks["map_pose_tf"] = self.buffer.can_transform("map", "base_link", rospy.Time())
+            registration = self.values.get("registration")
+            if self.mode == "localization":
+                checks["registration_converged"] = bool(registration and registration.has_converged)
+                checks["registration_inliers"] = bool(registration and registration.inlier_fraction > .2)
+            return {"mode": self.mode, "ready": all(checks.values()), "checks": checks,
+                    "messages_received": dict(self.counts),
+                    "registration_inlier_fraction": registration.inlier_fraction if registration else None,
+                    "registration_matching_error_m2": registration.matching_error if registration else None,
+                    "position_error_m_after_initial_alignment": self.error,
+                    "pose_source": "ground_truth_for_control_test" if self.mode == "sensors" else "real_algorithm"}
+
+    def publish(self, _event):
+        self.publisher.publish(String(data=json.dumps(self.report(), ensure_ascii=False)))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--timeout", type=float, default=45)
+    args = parser.parse_args(rospy.myargv()[1:])
+    rospy.init_node("simulation_check", anonymous=True)
+    try:
+        node = Check()
+        if args.once:
+            deadline = time.monotonic()+args.timeout
+            while not rospy.is_shutdown() and time.monotonic() < deadline:
+                value = node.report()
+                if value["ready"]:
+                    print(json.dumps(value, ensure_ascii=False, indent=2))
+                    break
+                time.sleep(.2)
+            else:
+                print(json.dumps(node.report(), ensure_ascii=False, indent=2))
+                raise SystemExit(1)
+        else:
+            rospy.spin()
+    except ValueError as error:
+        rospy.logfatal("Simulation config: %s", error)
+        raise SystemExit(1)

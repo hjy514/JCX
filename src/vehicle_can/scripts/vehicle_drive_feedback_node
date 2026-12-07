@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Decode the three autonomous-drive feedback frames received on CAN4."""
+
+import os
+import threading
+from typing import Dict, Tuple
+
+import rospy
+import rospkg
+
+from vehicle_can.drive_protocol import DriveProtocol, DriveProtocolError
+from vehicle_can.msg import CanFrame, DriveControlFeedback
+from vehicle_can.protocol import Protocol, ProtocolError
+
+
+class VehicleDriveFeedbackNode:
+    SWITCH_ROLES = (
+        "drive_engine_start_switch_feedback",
+        "drive_engine_stop_switch_feedback",
+        "drive_neutral_request_feedback",
+        "drive_manual_auto_switch_feedback",
+        "drive_front_light_switch_feedback",
+        "drive_rear_light_switch_feedback",
+        "drive_high_low_beam_switch_feedback",
+        "drive_power_on_f3_switch_feedback",
+        "drive_forward_request_feedback",
+        "drive_reverse_request_feedback",
+        "drive_parking_brake_request_feedback",
+        "drive_emergency_stop_feedback",
+        "drive_gear_up_request_feedback",
+        "drive_gear_down_request_feedback",
+        "drive_left_turn_light_request_feedback",
+        "drive_right_turn_light_request_feedback",
+        "drive_reverse_light_request_feedback",
+        "drive_horn_request_feedback",
+    )
+    STEERING_ROLES = (
+        "drive_steering_raw_feedback",
+        "drive_boom_raw_feedback",
+        "drive_bucket_raw_feedback",
+    )
+    PEDAL_ROLES = (
+        "drive_throttle_feedback",
+        "drive_brake_feedback",
+    )
+    ALL_ROLES = frozenset(SWITCH_ROLES + STEERING_ROLES + PEDAL_ROLES)
+
+    def __init__(self):
+        package_path = rospkg.RosPack().get_path("vehicle_can")
+        receive_config = rospy.get_param(
+            "~protocol_file",
+            os.path.join(package_path, "config", "vehicle.yaml"),
+        )
+        control_config = rospy.get_param(
+            "~control_config",
+            os.path.join(package_path, "config", "drive_control.yaml"),
+        )
+        self._protocol = Protocol.from_file(receive_config)
+        self._drive_protocol = DriveProtocol.from_file(control_config)
+        self._logical_channel = str(
+            rospy.get_param(
+                "~frame_channel", self._drive_protocol.logical_channel
+            )
+        ).strip()
+        raw_topic = str(
+            rospy.get_param("~raw_topic", "/can/{}/raw".format(
+                self._drive_protocol.channel
+            ))
+        ).strip()
+        feedback_topic = str(
+            rospy.get_param(
+                "~feedback_topic", self._drive_protocol.feedback_topic
+            )
+        ).strip()
+        if not self._logical_channel or not raw_topic or not feedback_topic:
+            raise ValueError("feedback channel and topics must not be empty")
+
+        self._lock = threading.RLock()
+        self._values: Dict[str, Tuple[object, rospy.Time, float]] = {}
+        self._publisher = rospy.Publisher(
+            feedback_topic, DriveControlFeedback, queue_size=10
+        )
+        self._subscriber = rospy.Subscriber(
+            raw_topic, CanFrame, self._on_frame, queue_size=1000
+        )
+        self._timer = rospy.Timer(rospy.Duration(0.1), self._on_timer)
+        rospy.loginfo(
+            "Drive feedback decoder started: %s (%s) -> %s",
+            raw_topic,
+            self._logical_channel,
+            feedback_topic,
+        )
+
+    def _on_frame(self, frame: CanFrame):
+        if frame.is_rtr or frame.is_error:
+            return
+        channel = frame.channel or frame.header.frame_id or None
+        if channel != self._logical_channel:
+            return
+        try:
+            decoded = self._protocol.decode(
+                frame.id,
+                bytes(frame.data[: frame.dlc]),
+                frame.is_extended,
+                channel=channel,
+            )
+        except ProtocolError as error:
+            rospy.logwarn_throttle(2.0, "Drive feedback decode failed: %s", error)
+            return
+
+        # Freshness uses local receipt time, not a CAN adapter clock.
+        stamp = rospy.Time.now()
+        changed = False
+        with self._lock:
+            for signal in decoded.values():
+                if signal.role not in self.ALL_ROLES:
+                    continue
+                timeout = (
+                    max(0.1, 3.0 * signal.period_ms / 1000.0)
+                    if signal.period_ms is not None
+                    else self._drive_protocol.feedback_timeout_sec
+                )
+                self._values[signal.role] = (signal.value, stamp, timeout)
+                changed = True
+        if changed:
+            self._publish()
+
+    def _fresh(self, role: str, now: rospy.Time) -> bool:
+        item = self._values.get(role)
+        if item is None:
+            return False
+        age = (now - item[1]).to_sec()
+        return 0.0 <= age <= item[2]
+
+    def _group_fresh(self, roles, now: rospy.Time) -> bool:
+        return all(self._fresh(role, now) for role in roles)
+
+    def _value(self, role: str, default=0):
+        return self._values.get(role, (default, rospy.Time(), 0.0))[0]
+
+    def _publish(self):
+        with self._lock:
+            now = rospy.Time.now()
+            message = DriveControlFeedback()
+            message.header.stamp = now
+            message.header.frame_id = self._logical_channel
+            message.switch_feedback_valid = self._group_fresh(
+                self.SWITCH_ROLES, now
+            )
+            message.steering_feedback_valid = self._group_fresh(
+                self.STEERING_ROLES, now
+            )
+            message.pedal_feedback_valid = self._group_fresh(
+                self.PEDAL_ROLES, now
+            )
+            message.all_valid = (
+                message.switch_feedback_valid
+                and message.steering_feedback_valid
+                and message.pedal_feedback_valid
+            )
+
+            message.engine_start_switch = bool(
+                self._value("drive_engine_start_switch_feedback")
+            )
+            message.engine_stop_switch = bool(
+                self._value("drive_engine_stop_switch_feedback")
+            )
+            message.neutral_request = bool(
+                self._value("drive_neutral_request_feedback")
+            )
+            message.manual_auto_switch = bool(
+                self._value("drive_manual_auto_switch_feedback")
+            )
+            message.front_light_switch = bool(
+                self._value("drive_front_light_switch_feedback")
+            )
+            message.rear_light_switch = bool(
+                self._value("drive_rear_light_switch_feedback")
+            )
+            message.high_low_beam_switch = bool(
+                self._value("drive_high_low_beam_switch_feedback")
+            )
+            message.power_on_f3_switch = bool(
+                self._value("drive_power_on_f3_switch_feedback")
+            )
+            message.forward_request = bool(
+                self._value("drive_forward_request_feedback")
+            )
+            message.reverse_request = bool(
+                self._value("drive_reverse_request_feedback")
+            )
+            message.parking_brake_request = bool(
+                self._value("drive_parking_brake_request_feedback")
+            )
+            message.emergency_stop = bool(
+                self._value("drive_emergency_stop_feedback")
+            )
+            message.gear_up_request = bool(
+                self._value("drive_gear_up_request_feedback")
+            )
+            message.gear_down_request = bool(
+                self._value("drive_gear_down_request_feedback")
+            )
+            message.left_turn_light_request = bool(
+                self._value("drive_left_turn_light_request_feedback")
+            )
+            message.right_turn_light_request = bool(
+                self._value("drive_right_turn_light_request_feedback")
+            )
+            message.reverse_light_request = bool(
+                self._value("drive_reverse_light_request_feedback")
+            )
+            message.horn_request = bool(
+                self._value("drive_horn_request_feedback")
+            )
+            message.steering_raw = int(
+                self._value("drive_steering_raw_feedback")
+            )
+            message.boom_raw = int(self._value("drive_boom_raw_feedback"))
+            message.bucket_raw = int(
+                self._value("drive_bucket_raw_feedback")
+            )
+            message.throttle_percent = float(
+                self._value("drive_throttle_feedback")
+            )
+            message.brake_percent = float(
+                self._value("drive_brake_feedback")
+            )
+            if message.steering_feedback_valid:
+                try:
+                    message.steering_percent = (
+                        self._drive_protocol.steering_from_raw(
+                            message.steering_raw
+                        )
+                    )
+                except DriveProtocolError as error:
+                    message.steering_feedback_valid = False
+                    message.all_valid = False
+                    rospy.logwarn_throttle(
+                        2.0, "Invalid steering feedback: %s", error
+                    )
+        self._publisher.publish(message)
+
+    def _on_timer(self, _event):
+        self._publish()
+
+
+if __name__ == "__main__":
+    rospy.init_node("vehicle_drive_feedback_node")
+    try:
+        VehicleDriveFeedbackNode()
+        rospy.spin()
+    except (
+        DriveProtocolError,
+        OSError,
+        ProtocolError,
+        ValueError,
+        rospkg.ResourceNotFound,
+    ) as error:
+        rospy.logfatal("Cannot start drive feedback decoder: %s", error)
+        raise SystemExit(1)

@@ -1,0 +1,29 @@
+<launch>
+  <!--
+    旧版兼容启动文件：人工/自动指令选择与单独车速闭环。
+    新系统请使用 motion_control.launch，不得与本文件同时启动。
+
+    RQT 人工输入:       /vehicle/drive_command
+    车速闭环输入:       /vehicle/speed_control/command
+    车速闭环 DriveCommand: /vehicle/drive_command/automatic
+    选择后唯一输出:       /vehicle/drive_command/selected
+  -->
+  <arg name="config" default="$(find vehicle_can)/config/speed_control.yaml"/>
+  <arg name="enable_speed_controller" default="true"/>
+
+  <node pkg="vehicle_can"
+        type="vehicle_drive_command_mux_node"
+        name="vehicle_drive_command_mux_node"
+        output="screen">
+    <param name="config" value="$(arg config)"/>
+  </node>
+
+  <group if="$(arg enable_speed_controller)">
+    <node pkg="vehicle_can"
+          type="vehicle_speed_controller_node"
+          name="vehicle_speed_controller_node"
+          output="screen">
+      <param name="config" value="$(arg config)"/>
+    </node>
+  </group>
+</launch>

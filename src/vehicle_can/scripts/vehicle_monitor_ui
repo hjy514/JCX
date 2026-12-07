@@ -1,0 +1,1329 @@
+#!/usr/bin/env python3
+"""Read-only PyQt5 dashboard for the vehicle_can ROS topics."""
+
+import signal
+import sys
+import threading
+import time
+from collections import deque
+
+import rospy
+from PyQt5 import QtCore, QtGui, QtWidgets
+from std_msgs.msg import Float32, String
+
+from vehicle_can.msg import (
+    CanFrame,
+    DriveCommand,
+    DriveControlFeedback,
+    DriveControlStatus,
+    MotionControlStatus,
+    VehicleState,
+)
+
+
+GREEN = "#16794A"
+RED = "#B42318"
+AMBER = "#B54708"
+BLUE = "#175CD3"
+GRAY = "#667085"
+TEXT = "#182230"
+PANEL = "#FFFFFF"
+BACKGROUND = "#F2F4F7"
+
+
+def _bool_text(value):
+    return "是" if bool(value) else "否"
+
+
+def _on_off(value):
+    return "ON" if bool(value) else "OFF"
+
+
+def _number(unit="", digits=1):
+    def formatter(value):
+        return ("{:.%df}" % digits).format(float(value)) + unit
+
+    return formatter
+
+
+def _integer(value):
+    return str(int(value))
+
+
+def _text(value):
+    value = str(value)
+    return value if value else "无"
+
+
+def _manual_remote_mode(value):
+    return {
+        "MANUAL": "手动",
+        "REMOTE": "遥控",
+        "INVALID": "无效",
+    }.get(str(value), str(value))
+
+
+def _key_position(value):
+    return {
+        "INVALID": "无效",
+        "ACC": "ACC",
+        "ON": "ON",
+        "START": "START",
+    }.get(str(value), str(value))
+
+
+VEHICLE_FIELDS = (
+    ("speed_kph", "车速", _number(" km/h", 1)),
+    ("travel_direction", "行驶方向", _text),
+    ("manual_remote_mode", "手动/遥控状态", _manual_remote_mode),
+    ("key_position", "钥匙挡位", _key_position),
+    ("current_gear", "当前挡位", _text),
+    ("signed_speed_mps", "带方向速度", _number(" m/s", 2)),
+    (
+        "steering_encoder_angle_deg",
+        "编码器绝对角度 (0–360°)",
+        _number(" °", 2),
+    ),
+    (
+        "articulation_angle_deg",
+        "实际铰接角（左转+ / 右转-）",
+        _number(" °", 2),
+    ),
+    ("steering_pump_pressure_bar", "转向泵压力", _number(" bar", 1)),
+    ("brake_active", "制动开关", _on_off),
+    ("parking_brake_valve_active", "停车制动阀状态", _on_off),
+    ("brake_pressure_bar", "制动压力", _number(" bar", 1)),
+    ("shift_down_button_pressed", "减挡按键", _on_off),
+    ("shift_up_button_pressed", "加挡按键", _on_off),
+    ("start_button_pressed", "Start 状态", _on_off),
+    ("horn_button_pressed", "喇叭按键", _on_off),
+    ("parking_brake_button_pressed", "驻车按键", _on_off),
+    ("vehicle_tilt_x_deg", "整车倾角 X", _number(" °", 2)),
+    ("vehicle_tilt_y_deg", "整车倾角 Y", _number(" °", 2)),
+    ("motor_speed_rpm", "电机转速", _number(" rpm", 0)),
+    ("motor_torque_nm", "电机扭矩", _number(" Nm", 1)),
+    ("speed_valid", "车速有效", _bool_text),
+    ("direction_valid", "方向有效", _bool_text),
+    ("manual_remote_mode_valid", "手动/遥控状态有效", _bool_text),
+    ("key_position_valid", "钥匙挡位有效", _bool_text),
+    ("current_gear_valid", "挡位有效", _bool_text),
+    ("signed_speed_valid", "带符号车速有效", _bool_text),
+    ("brake_valid", "制动数据有效", _bool_text),
+    ("parking_brake_valve_valid", "停车制动阀有效", _bool_text),
+    ("controls_valid", "开关数据有效", _bool_text),
+    ("tilt_valid", "整车倾角有效", _bool_text),
+    ("steering_encoder_angle_valid", "编码器角度有效", _bool_text),
+    ("articulation_angle_valid", "实际铰接角有效", _bool_text),
+    ("motor_valid", "电机数据有效", _bool_text),
+)
+
+FEEDBACK_FIELDS = (
+    ("switch_feedback_valid", "开关反馈有效", _bool_text),
+    ("steering_feedback_valid", "手柄反馈有效", _bool_text),
+    ("pedal_feedback_valid", "踏板反馈有效", _bool_text),
+    ("all_valid", "反馈全部有效", _bool_text),
+    ("engine_start_switch", "发动机启动反馈", _on_off),
+    ("engine_stop_switch", "发动机停止反馈", _on_off),
+    ("neutral_request", "空挡反馈", _on_off),
+    ("manual_auto_switch", "手动/自动切换反馈", _on_off),
+    ("front_light_switch", "前灯反馈", _on_off),
+    ("rear_light_switch", "后灯反馈", _on_off),
+    ("high_low_beam_switch", "远近光/角灯反馈", _on_off),
+    ("power_on_f3_switch", "F3 上电反馈", _on_off),
+    ("forward_request", "前进反馈", _on_off),
+    ("reverse_request", "后退反馈", _on_off),
+    ("parking_brake_request", "驻车请求反馈", _on_off),
+    ("emergency_stop", "急停反馈", _on_off),
+    ("gear_up_request", "挡位加反馈", _on_off),
+    ("gear_down_request", "挡位减反馈", _on_off),
+    ("left_turn_light_request", "左转向灯反馈", _on_off),
+    ("right_turn_light_request", "右转向灯反馈", _on_off),
+    ("reverse_light_request", "倒车灯反馈", _on_off),
+    ("horn_request", "喇叭反馈", _on_off),
+    ("steering_raw", "转向原始值", _integer),
+    ("steering_percent", "转向百分比", _number(" %", 1)),
+    ("boom_raw", "大臂原始值", _integer),
+    ("bucket_raw", "铲斗原始值", _integer),
+    ("throttle_percent", "油门反馈", _number(" %", 1)),
+    ("brake_percent", "刹车反馈", _number(" %", 1)),
+)
+
+STATUS_FIELDS = (
+    ("dry_run", "Dry-run", _bool_text),
+    ("armed", "软件已解锁", _bool_text),
+    ("command_fresh", "指令新鲜", _bool_text),
+    ("failsafe_active", "失效保护激活", _bool_text),
+    ("alive_counter", "生命信号", _integer),
+    ("last_error", "最近错误", _text),
+)
+
+COMMAND_FIELDS = (
+    ("enable", "指令使能", _bool_text),
+    ("gear", "请求挡位", _integer),
+    ("steering_percent", "转向指令", _number(" %", 1)),
+    ("throttle_percent", "油门指令", _number(" %", 1)),
+    ("brake_percent", "刹车指令", _number(" %", 1)),
+    ("engine_start_switch", "发动机启动开关", _on_off),
+    ("engine_stop_switch", "发动机停止开关", _on_off),
+    ("manual_auto_switch", "手动/自动切换开关", _on_off),
+    ("power_on_f3_switch", "F3 上电开关", _on_off),
+    ("parking_brake_request", "驻车请求", _on_off),
+    ("emergency_stop", "急停请求", _on_off),
+    ("gear_up_request", "挡位加请求", _on_off),
+    ("gear_down_request", "挡位减请求", _on_off),
+    ("front_light_switch", "前灯开关", _on_off),
+    ("rear_light_switch", "后灯开关", _on_off),
+    ("high_low_beam_switch", "远近光/角灯开关", _on_off),
+    ("left_turn_light_request", "左转向灯请求", _on_off),
+    ("right_turn_light_request", "右转向灯请求", _on_off),
+    ("reverse_light_request", "倒车灯请求", _on_off),
+    ("horn_request", "喇叭请求", _on_off),
+)
+
+MOTION_CONTROL_FIELDS = (
+    ("enabled", "运动闭环使能", _bool_text),
+    ("feedback_valid", "全部反馈有效", _bool_text),
+    ("speed_feedback_valid", "车速反馈有效", _bool_text),
+    ("steering_feedback_valid", "铰接角反馈有效", _bool_text),
+    ("steering_enabled", "转向闭环使能", _bool_text),
+    ("requested_gear", "目标挡位", _integer),
+    ("requested_speed_kph", "原始目标车速", _number(" km/h", 2)),
+    (
+        "limited_target_speed_kph",
+        "斜坡限制后目标车速",
+        _number(" km/h", 2),
+    ),
+    ("actual_speed_kph", "VCU 实际车速", _number(" km/h", 2)),
+    ("speed_error_kph", "车速误差", _number(" km/h", 2)),
+    ("throttle_percent", "闭环油门输出", _number(" %", 1)),
+    ("brake_percent", "闭环刹车输出", _number(" %", 1)),
+    (
+        "requested_articulation_angle_deg",
+        "目标铰接角",
+        _number(" °", 2),
+    ),
+    (
+        "limited_target_articulation_angle_deg",
+        "限幅后目标铰接角",
+        _number(" °", 2),
+    ),
+    ("actual_articulation_angle_deg", "实际铰接角", _number(" °", 2)),
+    ("articulation_error_deg", "铰接角误差", _number(" °", 2)),
+    ("steering_percent", "转向速度指令", _number(" %", 1)),
+    ("speed_state", "速度闭环状态", _text),
+    ("steering_state", "转向闭环状态", _text),
+    ("state", "统一运动状态", _text),
+    ("fault_reason", "故障原因", _text),
+)
+
+
+# A displayed value may be republished in an aggregate ROS message much faster
+# than its source CAN frame.  Use the actual source frame(s) for the per-field
+# frequency so, for example, vehicle speed reflects 0x180E80D2 rather than the
+# publication rate of /vehicle/state.
+CAN3_VCU_STATE_1 = (("can3", 0x180180D2, True),)
+CAN3_VCU_STATE_4 = (("can3", 0x180480D2, True),)
+CAN3_VCU_STATE_14 = (("can3", 0x180E80D2, True),)
+CAN4_VEHICLE_INCLINOMETER = (("can4", 0x111, False),)
+CAN4_STEERING_ENCODER = (("can4", 0x18163011, True),)
+CAN4_MCU_STATE_1 = (("can4", 0x18FF41F0, True),)
+CAN4_SWITCH_FEEDBACK = (("can4", 0x18148011, True),)
+CAN4_JOYSTICK_FEEDBACK = (("can4", 0x18158011, True),)
+CAN4_PEDAL_FEEDBACK = (("can4", 0x18168011, True),)
+
+VEHICLE_FIELD_SOURCES = {}
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(
+        (
+            "travel_direction",
+            "manual_remote_mode",
+            "key_position",
+            "current_gear",
+            "brake_active",
+            "parking_brake_valve_active",
+            "shift_down_button_pressed",
+            "shift_up_button_pressed",
+            "start_button_pressed",
+            "horn_button_pressed",
+            "parking_brake_button_pressed",
+            "direction_valid",
+            "manual_remote_mode_valid",
+            "key_position_valid",
+            "current_gear_valid",
+            "parking_brake_valve_valid",
+            "controls_valid",
+        ),
+        CAN3_VCU_STATE_1,
+    )
+)
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(("speed_kph", "speed_valid"), CAN3_VCU_STATE_14)
+)
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(
+        ("vehicle_tilt_x_deg", "vehicle_tilt_y_deg", "tilt_valid"),
+        CAN4_VEHICLE_INCLINOMETER,
+    )
+)
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(
+        (
+            "steering_encoder_angle_deg",
+            "articulation_angle_deg",
+            "steering_encoder_angle_valid",
+            "articulation_angle_valid",
+        ),
+        CAN4_STEERING_ENCODER,
+    )
+)
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(
+        ("steering_pump_pressure_bar", "brake_pressure_bar"),
+        CAN3_VCU_STATE_4,
+    )
+)
+VEHICLE_FIELD_SOURCES.update(
+    dict.fromkeys(
+        ("motor_speed_rpm", "motor_torque_nm", "motor_valid"),
+        CAN4_MCU_STATE_1,
+    )
+)
+VEHICLE_FIELD_SOURCES["signed_speed_mps"] = (
+    CAN3_VCU_STATE_1 + CAN3_VCU_STATE_14
+)
+VEHICLE_FIELD_SOURCES["signed_speed_valid"] = (
+    CAN3_VCU_STATE_1 + CAN3_VCU_STATE_14
+)
+VEHICLE_FIELD_SOURCES["brake_valid"] = CAN3_VCU_STATE_1 + CAN3_VCU_STATE_4
+
+FEEDBACK_FIELD_SOURCES = {}
+FEEDBACK_FIELD_SOURCES.update(
+    dict.fromkeys(
+        (
+            "switch_feedback_valid",
+            "engine_start_switch",
+            "engine_stop_switch",
+            "neutral_request",
+            "manual_auto_switch",
+            "front_light_switch",
+            "rear_light_switch",
+            "high_low_beam_switch",
+            "power_on_f3_switch",
+            "forward_request",
+            "reverse_request",
+            "parking_brake_request",
+            "emergency_stop",
+            "gear_up_request",
+            "gear_down_request",
+            "left_turn_light_request",
+            "right_turn_light_request",
+            "reverse_light_request",
+            "horn_request",
+        ),
+        CAN4_SWITCH_FEEDBACK,
+    )
+)
+FEEDBACK_FIELD_SOURCES.update(
+    dict.fromkeys(
+        (
+            "steering_feedback_valid",
+            "steering_raw",
+            "steering_percent",
+            "boom_raw",
+            "bucket_raw",
+        ),
+        CAN4_JOYSTICK_FEEDBACK,
+    )
+)
+FEEDBACK_FIELD_SOURCES.update(
+    dict.fromkeys(
+        ("pedal_feedback_valid", "throttle_percent", "brake_percent"),
+        CAN4_PEDAL_FEEDBACK,
+    )
+)
+FEEDBACK_FIELD_SOURCES["all_valid"] = (
+    CAN4_SWITCH_FEEDBACK + CAN4_JOYSTICK_FEEDBACK + CAN4_PEDAL_FEEDBACK
+)
+
+
+# The parser declares a signal stale after three expected CAN periods.  Keep
+# the same thresholds here so the UI can explain *why* the aggregate VCU badge
+# is amber instead of only saying "data invalid".
+VCU_HEALTH_RULES = (
+    ("speed_valid", "车速", "speed_kph", 0.15),
+    ("direction_valid", "行驶方向", "travel_direction", 0.30),
+    (
+        "manual_remote_mode_valid",
+        "手动/遥控状态",
+        "manual_remote_mode",
+        0.30,
+    ),
+    ("key_position_valid", "钥匙挡位", "key_position", 0.30),
+    ("current_gear_valid", "当前挡位", "current_gear", 0.30),
+    (
+        "parking_brake_valve_valid",
+        "停车制动阀",
+        "parking_brake_valve_active",
+        0.30,
+    ),
+)
+
+
+def _vehicle_health_issues(values, frequencies):
+    """Return user-facing causes for an amber VCU parsing badge."""
+    if values is None:
+        return []
+
+    issues = []
+    for valid_name, label, value_name, freshness_timeout in VCU_HEALTH_RULES:
+        if bool(values.get(valid_name)):
+            continue
+
+        frequency = frequencies.get(valid_name) or {}
+        source = frequency.get("source") or "对应 CAN 源帧"
+        age = frequency.get("age")
+        value = values.get(value_name)
+        if age is None:
+            cause = "未收到 {}".format(source)
+        elif age > freshness_timeout:
+            cause = "{} 已超时 {:.2f}s（允许≤{:.2f}s）".format(
+                source, age, freshness_timeout
+            )
+        elif str(value).upper() == "INVALID":
+            cause = "{} 正常到达，但 VCU 返回值为 INVALID".format(
+                source
+            )
+        else:
+            cause = "{} 已恢复，等待解析状态刷新".format(source)
+
+        issues.append(
+            {
+                "valid_name": valid_name,
+                "label": label,
+                "cause": cause,
+            }
+        )
+    return issues
+
+
+class MonitorStore:
+    """Thread-safe snapshots shared by rospy callbacks and the Qt thread."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._snapshots = {}
+        self._topic_times = {}
+        self._raw = {
+            "can3": {"times": deque(maxlen=10000), "count": 0, "frames": {}},
+            "can4": {"times": deque(maxlen=10000), "count": 0, "frames": {}},
+        }
+
+    def update(self, name, values):
+        now = time.monotonic()
+        with self._lock:
+            self._snapshots[name] = (now, dict(values))
+            self._topic_times.setdefault(name, deque(maxlen=10000)).append(now)
+
+    def snapshot(self, name):
+        now = time.monotonic()
+        with self._lock:
+            item = self._snapshots.get(name)
+            if item is None:
+                return None, None
+            stamp, values = item
+            return dict(values), max(0.0, now - stamp)
+
+    def record_raw(self, name, message):
+        now = time.monotonic()
+        with self._lock:
+            raw = self._raw[name]
+            raw["times"].append(now)
+            raw["count"] += 1
+            raw["last_id"] = int(message.id)
+            raw["extended"] = bool(message.is_extended)
+            raw["dlc"] = int(message.dlc)
+            raw["is_error"] = bool(message.is_error)
+            raw["last_time"] = now
+            if not message.is_error and not message.is_rtr:
+                key = (int(message.id), bool(message.is_extended))
+                frame = raw["frames"].setdefault(
+                    key, {"times": deque(maxlen=10000), "count": 0}
+                )
+                frame["times"].append(now)
+                frame["count"] += 1
+                frame["last_time"] = now
+
+    @staticmethod
+    def _rate_snapshot(times, last_time, count, now):
+        cutoff = now - 2.0
+        while times and times[0] < cutoff:
+            times.popleft()
+        if len(times) >= 2:
+            rate = (len(times) - 1) / max(times[-1] - times[0], 1e-6)
+        else:
+            rate = 0.0
+        return {
+            "rate": rate,
+            "count": count,
+            "age": None if last_time is None else max(0.0, now - last_time),
+        }
+
+    def topic_rate_snapshot(self, name):
+        now = time.monotonic()
+        with self._lock:
+            times = self._topic_times.get(name)
+            snapshot = self._snapshots.get(name)
+            if times is None or snapshot is None:
+                return {"rate": 0.0, "count": 0, "age": None}
+            return self._rate_snapshot(times, snapshot[0], len(times), now)
+
+    def frame_rate_snapshot(self, name, frame_id, extended):
+        now = time.monotonic()
+        with self._lock:
+            frame = self._raw[name]["frames"].get((int(frame_id), bool(extended)))
+            if frame is None:
+                return {"rate": 0.0, "count": 0, "age": None}
+            return self._rate_snapshot(
+                frame["times"], frame.get("last_time"), frame["count"], now
+            )
+
+    def raw_snapshot(self, name):
+        now = time.monotonic()
+        with self._lock:
+            raw = self._raw[name]
+            last_time = raw.get("last_time")
+            frequency = self._rate_snapshot(
+                raw["times"], last_time, raw["count"], now
+            )
+            return {
+                "rate": frequency["rate"],
+                "count": raw["count"],
+                "last_id": raw.get("last_id"),
+                "extended": raw.get("extended", False),
+                "dlc": raw.get("dlc"),
+                "is_error": raw.get("is_error", False),
+                "age": None if last_time is None else max(0.0, now - last_time),
+            }
+
+
+class RosMonitor:
+    def __init__(self, store, topics):
+        self._store = store
+        self._subscribers = [
+            rospy.Subscriber(
+                topics["vehicle"], VehicleState, self._vehicle_callback, queue_size=10
+            ),
+            rospy.Subscriber(
+                topics["articulation"],
+                Float32,
+                self._articulation_callback,
+                queue_size=10,
+            ),
+            rospy.Subscriber(
+                topics["feedback"],
+                DriveControlFeedback,
+                self._feedback_callback,
+                queue_size=10,
+            ),
+            rospy.Subscriber(
+                topics["status"],
+                DriveControlStatus,
+                self._status_callback,
+                queue_size=10,
+            ),
+            rospy.Subscriber(
+                topics["command"], DriveCommand, self._command_callback, queue_size=10
+            ),
+            rospy.Subscriber(
+                topics["motion_control"],
+                MotionControlStatus,
+                self._motion_control_callback,
+                queue_size=10,
+            ),
+            rospy.Subscriber(
+                topics["command_source"],
+                String,
+                self._command_source_callback,
+                queue_size=10,
+            ),
+            rospy.Subscriber(
+                topics["can3"],
+                CanFrame,
+                lambda message: store.record_raw("can3", message),
+                queue_size=1000,
+            ),
+            rospy.Subscriber(
+                topics["can4"],
+                CanFrame,
+                lambda message: store.record_raw("can4", message),
+                queue_size=1000,
+            ),
+        ]
+
+    @staticmethod
+    def _extract(message, fields):
+        return {name: getattr(message, name) for name, _, _ in fields}
+
+    def _vehicle_callback(self, message):
+        self._store.update("vehicle", self._extract(message, VEHICLE_FIELDS))
+
+    def _articulation_callback(self, message):
+        self._store.update("articulation", {"angle_deg": float(message.data)})
+
+    def _feedback_callback(self, message):
+        self._store.update("feedback", self._extract(message, FEEDBACK_FIELDS))
+
+    def _status_callback(self, message):
+        self._store.update("status", self._extract(message, STATUS_FIELDS))
+
+    def _command_callback(self, message):
+        self._store.update("command", self._extract(message, COMMAND_FIELDS))
+
+    def _motion_control_callback(self, message):
+        self._store.update(
+            "motion_control", self._extract(message, MOTION_CONTROL_FIELDS)
+        )
+
+    def _command_source_callback(self, message):
+        self._store.update("command_source", {"text": str(message.data)})
+
+
+class StatusBadge(QtWidgets.QLabel):
+    def __init__(self, title):
+        super().__init__()
+        self._title = title
+        self.setMinimumHeight(54)
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.set_state("未收到", "unknown")
+
+    def set_state(self, detail, level):
+        colors = {
+            "ok": ("#ECFDF3", GREEN, "#ABEFC6"),
+            "warn": ("#FFFAEB", AMBER, "#FEDF89"),
+            "error": ("#FEF3F2", RED, "#FECDCA"),
+            "unknown": ("#F2F4F7", GRAY, "#D0D5DD"),
+        }
+        background, foreground, border = colors[level]
+        self.setText("<b>{}</b><br>{}".format(self._title, detail))
+        self.setToolTip(detail)
+        self.setStyleSheet(
+            "QLabel {background:%s;color:%s;border:1px solid %s;"
+            "border-radius:7px;padding:6px;}" % (background, foreground, border)
+        )
+
+
+class DataPanel(QtWidgets.QGroupBox):
+    def __init__(self, title, fields):
+        super().__init__(title)
+        self._fields = fields
+        layout = QtWidgets.QVBoxLayout(self)
+        self.source_status = QtWidgets.QLabel("未收到话题数据")
+        self.source_status.setWordWrap(True)
+        self.source_status.setStyleSheet("color:%s;" % GRAY)
+        layout.addWidget(self.source_status)
+
+        self.table = QtWidgets.QTableWidget(len(fields), 3)
+        self.table.setHorizontalHeaderLabels(("项目", "当前值", "频率"))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(
+            0, QtWidgets.QHeaderView.Stretch
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeToContents
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.ResizeToContents
+        )
+        self.table.setMinimumHeight(32 + len(fields) * 27)
+        self._value_items = {}
+        self._frequency_items = {}
+        for row, (name, label, _) in enumerate(fields):
+            label_item = QtWidgets.QTableWidgetItem(label)
+            value_item = QtWidgets.QTableWidgetItem("--")
+            frequency_item = QtWidgets.QTableWidgetItem("--")
+            value_item.setTextAlignment(
+                int(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            )
+            frequency_item.setTextAlignment(
+                int(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            )
+            self.table.setItem(row, 0, label_item)
+            self.table.setItem(row, 1, value_item)
+            self.table.setItem(row, 2, frequency_item)
+            self._value_items[name] = value_item
+            self._frequency_items[name] = frequency_item
+        layout.addWidget(self.table)
+
+    def set_source_status(self, text, level="unknown", tooltip=None):
+        colors = {
+            "ok": GREEN,
+            "warn": AMBER,
+            "error": RED,
+            "unknown": GRAY,
+        }
+        self.source_status.setText(text)
+        self.source_status.setStyleSheet("color:%s;" % colors[level])
+        self.source_status.setToolTip(tooltip if tooltip is not None else text)
+
+    def update_data(self, values, age, timeout, frequencies=None):
+        frequencies = frequencies or {}
+        if values is None:
+            self.set_source_status("未收到话题数据")
+            for item in self._value_items.values():
+                item.setText("--")
+                item.setForeground(QtGui.QColor(GRAY))
+            for item in self._frequency_items.values():
+                item.setText("--")
+                item.setForeground(QtGui.QColor(GRAY))
+            return
+
+        stale = age is None or age > timeout
+        self.set_source_status(
+            ("超时" if stale else "正常") + "  数据年龄 {:.2f} s".format(age),
+            "error" if stale else "ok",
+        )
+        for name, _, formatter in self._fields:
+            item = self._value_items[name]
+            value = values.get(name)
+            if value is None:
+                text = "--"
+            else:
+                try:
+                    text = formatter(value)
+                except (TypeError, ValueError):
+                    text = str(value)
+            item.setText(text)
+            frequency_item = self._frequency_items[name]
+            frequency = frequencies.get(name)
+            field_stale = stale
+            if frequency is not None and frequency.get("timeout") is not None:
+                field_stale = (
+                    frequency["age"] is None
+                    or frequency["age"] > frequency["timeout"]
+                )
+            item.setForeground(
+                QtGui.QColor(
+                    GRAY
+                    if value is None
+                    else self._field_color(name, value, field_stale)
+                )
+            )
+            if frequency is None or frequency["age"] is None:
+                frequency_item.setText("--")
+                frequency_item.setForeground(QtGui.QColor(GRAY))
+                frequency_item.setToolTip("尚未收到该数据源")
+            else:
+                rate = 0.0 if frequency["age"] > 2.0 else frequency["rate"]
+                frequency_item.setText("{:.1f} Hz".format(rate))
+                frequency_item.setForeground(
+                    QtGui.QColor(RED if frequency["age"] > 2.0 else TEXT)
+                )
+                frequency_item.setToolTip(frequency.get("source", ""))
+
+    @staticmethod
+    def _field_color(name, value, stale):
+        if stale:
+            return RED
+        if name.endswith("_valid"):
+            return GREEN if bool(value) else RED
+        if name in (
+            "emergency_stop",
+            "engine_stop_switch",
+            "failsafe_active",
+        ) and bool(value):
+            return RED
+        if name in (
+            "engine_start_switch",
+            "manual_auto_switch",
+            "power_on_f3_switch",
+        ) and bool(value):
+            return AMBER
+        if name == "last_error" and str(value):
+            return RED
+        if name == "armed":
+            return GREEN if bool(value) else AMBER
+        if name == "command_fresh":
+            return GREEN if bool(value) else RED
+        if name == "dry_run" and bool(value):
+            return BLUE
+        return TEXT
+
+
+class RawCanPanel(QtWidgets.QGroupBox):
+    def __init__(self):
+        super().__init__("CAN 原始接收")
+        layout = QtWidgets.QVBoxLayout(self)
+        self.table = QtWidgets.QTableWidget(2, 6)
+        self.table.setHorizontalHeaderLabels(
+            ("通道", "状态", "近期频率", "最后 ID", "DLC", "累计帧数")
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self._items = {}
+        for row, (name, label) in enumerate(
+            (("can3", "can_vcu_3 / CAN3 VCU"), ("can4", "can_back_4 / CAN4 无人驾驶"))
+        ):
+            self._items[name] = []
+            for column in range(6):
+                item = QtWidgets.QTableWidgetItem("--")
+                if column == 0:
+                    item.setText(label)
+                self.table.setItem(row, column, item)
+                self._items[name].append(item)
+        self.table.setMinimumHeight(112)
+        layout.addWidget(self.table)
+
+    def update_bus(self, name, snapshot, timeout):
+        items = self._items[name]
+        age = snapshot["age"]
+        if age is None:
+            items[1].setText("未收到")
+            color = GRAY
+        elif age > timeout:
+            items[1].setText("超时 {:.2f}s".format(age))
+            color = RED
+        elif snapshot["is_error"]:
+            items[1].setText("收到错误帧")
+            color = RED
+        else:
+            items[1].setText("正常")
+            color = GREEN
+        items[1].setForeground(QtGui.QColor(color))
+        items[2].setText("{:.1f} Hz".format(snapshot["rate"]))
+        frame_id = snapshot["last_id"]
+        if frame_id is None:
+            items[3].setText("--")
+        else:
+            width = 8 if snapshot["extended"] else 3
+            suffix = " 扩展" if snapshot["extended"] else " 标准"
+            items[3].setText(("0x{:0%dX}" % width).format(frame_id) + suffix)
+        items[4].setText("--" if snapshot["dlc"] is None else str(snapshot["dlc"]))
+        items[5].setText(str(snapshot["count"]))
+
+
+class MonitorWindow(QtWidgets.QMainWindow):
+    def __init__(self, store, settings):
+        super().__init__()
+        self._store = store
+        self._settings = settings
+        self.setWindowTitle("电动铲运机 CAN/ROS 状态监控")
+        self.resize(1450, 900)
+
+        central = QtWidgets.QWidget()
+        main_layout = QtWidgets.QVBoxLayout(central)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(10)
+
+        title = QtWidgets.QLabel("电动铲运机无人驾驶状态监控")
+        title.setStyleSheet("font-size:22px;font-weight:600;color:%s;" % TEXT)
+        main_layout.addWidget(title)
+
+        badge_layout = QtWidgets.QHBoxLayout()
+        self.badges = {
+            "can3": StatusBadge("CAN3 / VCU"),
+            "can4": StatusBadge("CAN4 / 无人驾驶"),
+            "vehicle": StatusBadge("VCU 解析"),
+            "feedback": StatusBadge("控制反馈"),
+            "status": StatusBadge("发送节点"),
+            "motion_control": StatusBadge("速度/转向闭环"),
+            "command_source": StatusBadge("指令来源"),
+        }
+        for badge in self.badges.values():
+            badge_layout.addWidget(badge)
+        main_layout.addLayout(badge_layout)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(scroll_content)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(10)
+
+        self.raw_panel = RawCanPanel()
+        self.panels = {
+            "vehicle": DataPanel("VCU 车辆状态", VEHICLE_FIELDS),
+            "feedback": DataPanel("无人驾驶控制反馈", FEEDBACK_FIELDS),
+            "status": DataPanel("电脑发送节点状态", STATUS_FIELDS),
+            "command": DataPanel("当前人可读指令", COMMAND_FIELDS),
+            "motion_control": DataPanel("速度/转向统一闭环", MOTION_CONTROL_FIELDS),
+        }
+        grid.addWidget(self.raw_panel, 0, 0, 1, 2)
+        grid.addWidget(self.panels["vehicle"], 1, 0)
+        grid.addWidget(self.panels["feedback"], 1, 1)
+        grid.addWidget(self.panels["status"], 2, 0)
+        grid.addWidget(self.panels["command"], 2, 1)
+        grid.addWidget(self.panels["motion_control"], 3, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        scroll.setWidget(scroll_content)
+        main_layout.addWidget(scroll, 1)
+
+        footer = QtWidgets.QLabel(
+            "只读监控：本界面不打开 CAN 发送口、不发布控制指令、不调用软件解锁服务。"
+            "各数据项频率按其源 CAN ID 最近 2 秒的接收情况统计。"
+        )
+        footer.setStyleSheet(
+            "background:#EFF8FF;color:%s;border:1px solid #B2DDFF;"
+            "border-radius:5px;padding:8px;" % BLUE
+        )
+        main_layout.addWidget(footer)
+        self.setCentralWidget(central)
+        self.setStyleSheet(
+            "QMainWindow,QScrollArea,QWidget{background:%s;}"
+            "QGroupBox{background:%s;border:1px solid #D0D5DD;border-radius:7px;"
+            "margin-top:13px;padding-top:10px;font-weight:600;color:%s;}"
+            "QGroupBox::title{subcontrol-origin:margin;left:10px;padding:0 4px;}"
+            "QTableWidget{background:white;color:%s;gridline-color:#EAECF0;"
+            "alternate-background-color:#F9FAFB;font-weight:400;}"
+            "QHeaderView::section{background:#F2F4F7;color:%s;padding:6px;"
+            "border:0;border-bottom:1px solid #D0D5DD;font-weight:600;}"
+            % (BACKGROUND, PANEL, TEXT, TEXT, TEXT)
+        )
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(int(settings["refresh_ms"]))
+        self.refresh()
+
+    @staticmethod
+    def _age_detail(age):
+        return "未收到" if age is None else "{:.2f} s".format(age)
+
+    def _update_topic_badge(self, name, label, age, timeout, valid=None):
+        if age is None:
+            self.badges[name].set_state("未收到", "unknown")
+        elif age > timeout:
+            self.badges[name].set_state("超时 " + self._age_detail(age), "error")
+        elif valid is False:
+            self.badges[name].set_state(label + " / 数据无效", "warn")
+        else:
+            self.badges[name].set_state(label + " / " + self._age_detail(age), "ok")
+
+    def _can_field_frequencies(self, field_sources):
+        frequencies = {}
+        for field_name, sources in field_sources.items():
+            snapshots = []
+            labels = []
+            for channel, frame_id, extended in sources:
+                snapshots.append(
+                    self._store.frame_rate_snapshot(channel, frame_id, extended)
+                )
+                labels.append(
+                    "{} 0x{:08X} {}帧".format(
+                        channel.upper(),
+                        frame_id,
+                        "扩展" if extended else "标准",
+                    )
+                )
+            if not snapshots or any(item["age"] is None for item in snapshots):
+                frequencies[field_name] = {
+                    "rate": 0.0,
+                    "age": None,
+                    "source": " + ".join(labels),
+                }
+            else:
+                # For values requiring more than one CAN frame, the slowest
+                # source limits how often the combined value is fully refreshed.
+                frequencies[field_name] = {
+                    "rate": min(item["rate"] for item in snapshots),
+                    "age": max(item["age"] for item in snapshots),
+                    "source": " + ".join(labels),
+                }
+        return frequencies
+
+    def _topic_field_frequencies(self, topic_name, fields):
+        snapshot = self._store.topic_rate_snapshot(topic_name)
+        frequency = {
+            "rate": snapshot["rate"],
+            "age": snapshot["age"],
+            "source": "ROS 话题：{}".format(topic_name),
+        }
+        return {name: frequency for name, _, _ in fields}
+
+    def refresh(self):
+        can_timeout = self._settings["can_timeout_sec"]
+        for name in ("can3", "can4"):
+            raw = self._store.raw_snapshot(name)
+            self.raw_panel.update_bus(name, raw, can_timeout)
+            if raw["age"] is None:
+                self.badges[name].set_state("未收到", "unknown")
+            elif raw["age"] > can_timeout:
+                self.badges[name].set_state(
+                    "超时 {:.2f} s".format(raw["age"]), "error"
+                )
+            elif raw["is_error"]:
+                self.badges[name].set_state("收到错误帧", "error")
+            else:
+                self.badges[name].set_state(
+                    "{:.1f} Hz".format(raw["rate"]), "ok"
+                )
+
+        vehicle, vehicle_age = self._store.snapshot("vehicle")
+        articulation, articulation_age = self._store.snapshot("articulation")
+        feedback, feedback_age = self._store.snapshot("feedback")
+        status, status_age = self._store.snapshot("status")
+        command, command_age = self._store.snapshot("command")
+        motion_control, motion_control_age = self._store.snapshot("motion_control")
+        command_source, _ = self._store.snapshot("command_source")
+
+        vehicle_frequencies = self._can_field_frequencies(
+            VEHICLE_FIELD_SOURCES
+        )
+        articulation_frequency = self._store.topic_rate_snapshot("articulation")
+        vehicle_frequencies["articulation_angle_deg"] = {
+            "rate": articulation_frequency["rate"],
+            "age": articulation_frequency["age"],
+            "source": "ROS 话题：/vehicle/steering/articulation_angle",
+            "timeout": self._settings["articulation_timeout_sec"],
+        }
+        if vehicle is not None and articulation is not None:
+            vehicle["articulation_angle_deg"] = articulation.get("angle_deg")
+        feedback_frequencies = self._can_field_frequencies(
+            FEEDBACK_FIELD_SOURCES
+        )
+        status_frequencies = self._topic_field_frequencies(
+            "status", STATUS_FIELDS
+        )
+        command_frequencies = self._topic_field_frequencies(
+            "command", COMMAND_FIELDS
+        )
+        motion_control_frequencies = self._topic_field_frequencies(
+            "motion_control", MOTION_CONTROL_FIELDS
+        )
+
+        self.panels["vehicle"].update_data(
+            vehicle,
+            vehicle_age,
+            self._settings["state_timeout_sec"],
+            vehicle_frequencies,
+        )
+        self.panels["feedback"].update_data(
+            feedback,
+            feedback_age,
+            self._settings["feedback_timeout_sec"],
+            feedback_frequencies,
+        )
+        self.panels["status"].update_data(
+            status,
+            status_age,
+            self._settings["status_timeout_sec"],
+            status_frequencies,
+        )
+        self.panels["command"].update_data(
+            command,
+            command_age,
+            self._settings["command_timeout_sec"],
+            command_frequencies,
+        )
+        self.panels["motion_control"].update_data(
+            motion_control,
+            motion_control_age,
+            self._settings["motion_control_timeout_sec"],
+            motion_control_frequencies,
+        )
+
+        vehicle_issues = _vehicle_health_issues(vehicle, vehicle_frequencies)
+        vehicle_valid = None if vehicle is None else not vehicle_issues
+        vehicle_is_fresh = (
+            vehicle_age is not None
+            and vehicle_age <= self._settings["state_timeout_sec"]
+        )
+        feedback_valid = None if feedback is None else bool(feedback.get("all_valid"))
+        if vehicle_is_fresh and vehicle_issues:
+            issue_labels = "、".join(
+                item["label"] for item in vehicle_issues[:2]
+            )
+            if len(vehicle_issues) > 2:
+                issue_labels += "等{}项".format(len(vehicle_issues))
+            issue_details = "\n".join(
+                "{}：{}".format(item["label"], item["cause"])
+                for item in vehicle_issues
+            )
+            self.badges["vehicle"].set_state(
+                "无效：" + issue_labels,
+                "warn",
+            )
+            self.badges["vehicle"].setToolTip(issue_details)
+            self.panels["vehicle"].set_source_status(
+                "VCU 解析异常：" + "；".join(
+                    "{}—{}".format(item["label"], item["cause"])
+                    for item in vehicle_issues
+                ),
+                "warn",
+                issue_details,
+            )
+        else:
+            self._update_topic_badge(
+                "vehicle",
+                "正常",
+                vehicle_age,
+                self._settings["state_timeout_sec"],
+                vehicle_valid,
+            )
+        self._update_topic_badge(
+            "feedback",
+            "正常",
+            feedback_age,
+            self._settings["feedback_timeout_sec"],
+            feedback_valid,
+        )
+        if status is None:
+            self.badges["status"].set_state("未收到", "unknown")
+        elif status_age > self._settings["status_timeout_sec"]:
+            self.badges["status"].set_state(
+                "超时 {:.2f} s".format(status_age), "error"
+            )
+        elif status.get("failsafe_active") or status.get("last_error"):
+            self.badges["status"].set_state("失效保护/错误", "error")
+        elif status.get("dry_run"):
+            self.badges["status"].set_state("DRY-RUN", "warn")
+        elif status.get("armed"):
+            self.badges["status"].set_state("实车已解锁", "ok")
+        else:
+            self.badges["status"].set_state("未解锁", "warn")
+
+        if motion_control is None:
+            self.badges["motion_control"].set_state("未收到", "unknown")
+        elif motion_control_age > self._settings["motion_control_timeout_sec"]:
+            self.badges["motion_control"].set_state(
+                "超时 {:.2f} s".format(motion_control_age), "error"
+            )
+        elif motion_control.get("fault_reason"):
+            self.badges["motion_control"].set_state(
+                str(motion_control.get("fault_reason")), "error"
+            )
+        elif motion_control.get("enabled"):
+            self.badges["motion_control"].set_state(
+                str(motion_control.get("state")), "ok"
+            )
+        else:
+            self.badges["motion_control"].set_state("未使能", "warn")
+
+        if command_source is None:
+            self.badges["command_source"].set_state("未收到", "unknown")
+        else:
+            # This topic is latched and only changes when the source changes;
+            # its age is not a communication fault.
+            source_text = str(command_source.get("text", "未知"))
+            source_level = (
+                "warn"
+                if any(
+                    token in source_text.lower()
+                    for token in (
+                        "waiting",
+                        "stale",
+                        "missing",
+                        "disabled",
+                    )
+                )
+                else "ok"
+            )
+            self.badges["command_source"].set_state(
+                source_text, source_level
+            )
+
+
+def _ros_parameters():
+    topics = {
+        "vehicle": rospy.get_param("~vehicle_state_topic", "/vehicle/state"),
+        "articulation": rospy.get_param(
+            "~articulation_angle_topic",
+            "/vehicle/steering/articulation_angle",
+        ),
+        "feedback": rospy.get_param(
+            "~drive_feedback_topic", "/vehicle/drive_control/feedback"
+        ),
+        "status": rospy.get_param(
+            "~drive_status_topic", "/vehicle/drive_control/status"
+        ),
+        "command": rospy.get_param("~drive_command_topic", "/vehicle/drive_command"),
+        "motion_control": rospy.get_param(
+            "~motion_control_status_topic", "/vehicle/motion_control/status"
+        ),
+        "command_source": rospy.get_param(
+            "~command_source_topic",
+            "/vehicle/drive_command_mux/active_source",
+        ),
+        "can3": rospy.get_param("~can3_raw_topic", "/can/can_vcu_3/raw"),
+        "can4": rospy.get_param("~can4_raw_topic", "/can/can_back_4/raw"),
+    }
+    settings = {
+        "refresh_ms": max(50, int(rospy.get_param("~refresh_ms", 100))),
+        "can_timeout_sec": float(rospy.get_param("~can_timeout_sec", 0.5)),
+        "state_timeout_sec": float(rospy.get_param("~state_timeout_sec", 0.5)),
+        "articulation_timeout_sec": float(
+            rospy.get_param("~articulation_timeout_sec", 0.5)
+        ),
+        "feedback_timeout_sec": float(
+            rospy.get_param("~feedback_timeout_sec", 0.35)
+        ),
+        "status_timeout_sec": float(rospy.get_param("~status_timeout_sec", 0.5)),
+        "command_timeout_sec": float(
+            rospy.get_param("~command_timeout_sec", 0.3)
+        ),
+        "motion_control_timeout_sec": float(
+            rospy.get_param("~motion_control_timeout_sec", 0.3)
+        ),
+    }
+    return topics, settings
+
+
+def _sample_store():
+    store = MonitorStore()
+    store.update(
+        "vehicle",
+        {
+            name: (
+                True
+                if name.endswith("_valid")
+                else {
+                    "speed_kph": 0.0,
+                    "travel_direction": "N",
+                    "manual_remote_mode": "REMOTE",
+                    "key_position": "ON",
+                    "current_gear": "N",
+                    "signed_speed_mps": 0.0,
+                    "steering_pump_pressure_bar": 112.4,
+                    "brake_active": True,
+                    "parking_brake_valve_active": True,
+                    "brake_pressure_bar": 38.2,
+                    "vehicle_tilt_x_deg": 1.25,
+                    "vehicle_tilt_y_deg": -0.75,
+                    "steering_encoder_angle_deg": 0.0,
+                    "motor_speed_rpm": 0.0,
+                    "motor_torque_nm": 0.0,
+                }.get(name, False)
+            )
+            for name, _, _ in VEHICLE_FIELDS
+        },
+    )
+    store.update("articulation", {"angle_deg": 0.0})
+    store.update(
+        "feedback",
+        {
+            name: (
+                True
+                if name.endswith("_valid") or name == "neutral_request"
+                else 2500
+                if name in ("steering_raw", "boom_raw", "bucket_raw")
+                else 0.0
+            )
+            for name, _, _ in FEEDBACK_FIELDS
+        },
+    )
+    store.update(
+        "status",
+        {
+            "dry_run": True,
+            "armed": False,
+            "command_fresh": True,
+            "failsafe_active": False,
+            "alive_counter": 42,
+            "last_error": "",
+        },
+    )
+    store.update(
+        "command",
+        {name: (0.0 if "percent" in name else False) for name, _, _ in COMMAND_FIELDS},
+    )
+    store.update(
+        "motion_control",
+        {
+            "enabled": True,
+            "feedback_valid": True,
+            "requested_gear": 1,
+            "requested_speed_kph": 1.0,
+            "limited_target_speed_kph": 0.6,
+            "actual_speed_kph": 0.0,
+            "speed_error_kph": 0.6,
+            "throttle_percent": 1.2,
+            "brake_percent": 0.0,
+            "requested_articulation_angle_deg": 5.0,
+            "limited_target_articulation_angle_deg": 5.0,
+            "actual_articulation_angle_deg": 2.0,
+            "articulation_error_deg": 3.0,
+            "steering_percent": 32.2,
+            "speed_state": "THROTTLE",
+            "steering_state": "LEFT",
+            "state": "ACTIVE",
+            "fault_reason": "",
+            "speed_feedback_valid": True,
+            "steering_feedback_valid": True,
+            "steering_enabled": True,
+            "feedback_valid": True,
+        },
+    )
+    store.update("command_source", {"text": "automatic"})
+    return store
+
+
+def main():
+    self_test = "--self-test" in sys.argv
+    if self_test:
+        qt_arguments = [sys.argv[0]]
+    else:
+        rospy.init_node("vehicle_monitor_ui", disable_signals=True)
+        qt_arguments = rospy.myargv(argv=sys.argv)
+
+    application = QtWidgets.QApplication(qt_arguments)
+    application.setApplicationName("vehicle_monitor_ui")
+    application.setFont(QtGui.QFont("Noto Sans CJK SC", 10))
+
+    if self_test:
+        settings = {
+            "refresh_ms": 100,
+            "can_timeout_sec": 0.5,
+            "state_timeout_sec": 0.5,
+            "articulation_timeout_sec": 0.5,
+            "feedback_timeout_sec": 0.35,
+            "status_timeout_sec": 0.5,
+            "command_timeout_sec": 0.3,
+            "motion_control_timeout_sec": 0.3,
+        }
+        window = MonitorWindow(_sample_store(), settings)
+        window.show()
+        screenshot_path = None
+        for argument in sys.argv:
+            if argument.startswith("--screenshot="):
+                screenshot_path = argument.split("=", 1)[1]
+
+        def finish_self_test():
+            if screenshot_path:
+                window.grab().save(screenshot_path)
+            application.quit()
+
+        QtCore.QTimer.singleShot(300, finish_self_test)
+        return application.exec_()
+
+    topics, settings = _ros_parameters()
+    store = MonitorStore()
+    monitor = RosMonitor(store, topics)
+    window = MonitorWindow(store, settings)
+    window.show()
+
+    signal.signal(signal.SIGINT, lambda *_: application.quit())
+    signal.signal(signal.SIGTERM, lambda *_: application.quit())
+    shutdown_timer = QtCore.QTimer()
+    shutdown_timer.timeout.connect(
+        lambda: application.quit() if rospy.is_shutdown() else None
+    )
+    shutdown_timer.start(200)
+
+    def shutdown_ros():
+        if not rospy.is_shutdown():
+            rospy.signal_shutdown("vehicle monitor UI closed")
+
+    application.aboutToQuit.connect(shutdown_ros)
+    # Keep references alive for the duration of the Qt event loop.
+    window._ros_monitor = monitor
+    window._shutdown_timer = shutdown_timer
+    return application.exec_()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,70 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <world name="mine_test">
+    <gravity>0 0 -9.81</gravity>
+    <physics type="ode"><max_step_size>0.005</max_step_size><real_time_update_rate>200</real_time_update_rate></physics>
+    <scene><ambient>0.65 0.65 0.65 1</ambient><background>0.12 0.15 0.19 1</background><shadows>false</shadows></scene>
+    <light name="sun" type="directional"><pose>0 0 15 0 0 0</pose><diffuse>0.8 0.8 0.8 1</diffuse><direction>-0.3 -0.2 -1</direction></light>
+    <model name="floor"><static>true</static><link name="link">
+      <collision name="c"><geometry><box><size>100 70 0.2</size></box></geometry><pose>20 5 -0.1 0 0 0</pose></collision>
+      <visual name="v"><geometry><box><size>100 70 0.2</size></box></geometry><pose>20 5 -0.1 0 0 0</pose><material><ambient>0.35 0.32 0.28 1</ambient></material></visual>
+    </link></model>
+    <model name="south_wall"><static>true</static><pose>22.5 -6 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>75 0.5 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>75 0.5 4.5</size></box></geometry><material><ambient>0.45 0.43 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="north_wall_west"><static>true</static><pose>0.5 6 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>31 0.5 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>31 0.5 4.5</size></box></geometry><material><ambient>0.5 0.45 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="north_wall_east"><static>true</static><pose>44 6 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>32 0.5 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>32 0.5 4.5</size></box></geometry><material><ambient>0.5 0.45 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="west_end"><static>true</static><pose>-15 0 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.5 12 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.5 12 4.5</size></box></geometry><material><ambient>0.4 0.4 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="east_end"><static>true</static><pose>60 0 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.5 12 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.5 12 4.5</size></box></geometry><material><ambient>0.4 0.4 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="branch_west"><static>true</static><pose>16 15 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.5 18 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.5 18 4.5</size></box></geometry><material><ambient>0.4 0.45 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="branch_east"><static>true</static><pose>28 15 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.5 18 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.5 18 4.5</size></box></geometry><material><ambient>0.4 0.45 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="branch_end"><static>true</static><pose>22 24 2.25 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>12 0.5 4.5</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>12 0.5 4.5</size></box></geometry><material><ambient>0.4 0.4 0.4 1</ambient></material></visual>
+    </link></model>
+    <model name="main_roof"><static>true</static><pose>22.5 0 4.65 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>75 12 0.3</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>75 12 0.3</size></box></geometry><material><ambient>0.3 0.3 0.3 1</ambient></material></visual>
+    </link></model>
+    <model name="branch_roof"><static>true</static><pose>22 15 4.65 0 0 0</pose><link name="link">
+      <collision name="c"><geometry><box><size>12 18 0.3</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>12 18 0.3</size></box></geometry><material><ambient>0.3 0.3 0.3 1</ambient></material></visual>
+    </link></model>
+    <model name="pillar_a"><static>true</static><pose>8 -4.1 2.2 0 0 0.2</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.8 0.8 4.4</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.8 0.8 4.4</size></box></geometry><material><ambient>0.8 0.65 0.1 1</ambient></material></visual>
+    </link></model>
+    <model name="pillar_b"><static>true</static><pose>13 3.7 2.2 0 0 -0.15</pose><link name="link">
+      <collision name="c"><geometry><box><size>0.65 1 4.4</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>0.65 1 4.4</size></box></geometry><material><ambient>0.8 0.65 0.1 1</ambient></material></visual>
+    </link></model>
+    <model name="crate_a"><static>true</static><pose>32 -3 0.7 0 0 0.3</pose><link name="link">
+      <collision name="c"><geometry><box><size>2.0 1.5 1.4</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>2.0 1.5 1.4</size></box></geometry><material><ambient>0.15 0.5 0.65 1</ambient></material></visual>
+    </link></model>
+    <model name="rock_a"><static>true</static><pose>42 3 0.9 0.1 0.2 -0.4</pose><link name="link">
+      <collision name="c"><geometry><box><size>2.8 1.9 1.8</size></box></geometry></collision>
+      <visual name="v"><geometry><box><size>2.8 1.9 1.8</size></box></geometry><material><ambient>0.35 0.3 0.3 1</ambient></material></visual>
+    </link></model>
+    <gui><camera name="overview"><pose>-12 -18 17 0 0.55 0.65</pose><view_controller>orbit</view_controller></camera></gui>
+  </world>
+</sdf>

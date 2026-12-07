@@ -1,0 +1,51 @@
+<launch>
+  <!-- Reuse the vendor single-sensor entry; namespaces do not prefix TF IDs. -->
+  <arg name="front_ip" default="192.168.1.200"/>
+  <arg name="rear_ip" default="192.168.1.201"/>
+  <arg name="local_ip" default="192.168.1.237"/>
+  <arg name="front_enabled" default="true"/>
+  <arg name="rear_enabled" default="true"/>
+  <arg name="front_ns" default="front/ouster"/>
+  <arg name="rear_ns" default="rear/ouster"/>
+  <arg name="front_lidar_port" default="8500"/>
+  <arg name="front_imu_port" default="8501"/>
+  <arg name="rear_lidar_port" default="8502"/>
+  <arg name="rear_imu_port" default="8503"/>
+  <arg name="timestamp_mode" default="TIME_FROM_ROS_TIME"/>
+  <arg name="lidar_mode" default=" "/>
+  <arg name="point_type" default="original"/>
+  <arg name="proc_mask" default="IMG|PCL|IMU|SCAN|TLM"/>
+
+  <include file="$(find ouster_ros)/launch/sensor.launch" if="$(arg front_enabled)">
+    <arg name="sensor_hostname" value="$(arg front_ip)"/>
+    <arg name="udp_dest" value="$(arg local_ip)"/>
+    <arg name="ouster_ns" value="$(arg front_ns)"/>
+    <arg name="sensor_frame" value="front_os_sensor"/>
+    <arg name="lidar_frame" value="front_os_lidar"/>
+    <arg name="imu_frame" value="front_os_imu"/>
+    <arg name="point_cloud_frame" value="front_os_sensor"/>
+    <arg name="lidar_port" value="$(arg front_lidar_port)"/>
+    <arg name="imu_port" value="$(arg front_imu_port)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="lidar_mode" value="$(arg lidar_mode)"/>
+    <arg name="point_type" value="$(arg point_type)"/>
+    <arg name="proc_mask" value="$(arg proc_mask)"/>
+    <arg name="viz" value="false"/>
+  </include>
+  <include file="$(find ouster_ros)/launch/sensor.launch" if="$(arg rear_enabled)">
+    <arg name="sensor_hostname" value="$(arg rear_ip)"/>
+    <arg name="udp_dest" value="$(arg local_ip)"/>
+    <arg name="ouster_ns" value="$(arg rear_ns)"/>
+    <arg name="sensor_frame" value="rear_os_sensor"/>
+    <arg name="lidar_frame" value="rear_os_lidar"/>
+    <arg name="imu_frame" value="rear_os_imu"/>
+    <arg name="point_cloud_frame" value="rear_os_sensor"/>
+    <arg name="lidar_port" value="$(arg rear_lidar_port)"/>
+    <arg name="imu_port" value="$(arg rear_imu_port)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="lidar_mode" value="$(arg lidar_mode)"/>
+    <arg name="point_type" value="$(arg point_type)"/>
+    <arg name="proc_mask" value="$(arg proc_mask)"/>
+    <arg name="viz" value="false"/>
+  </include>
+</launch>

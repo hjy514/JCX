@@ -1,0 +1,101 @@
+<?xml version="1.0"?>
+<!-- ============================================================
+     地下矿 Ouster 实时定位 - 第一版（先求跑通）
+     - 加载 liorf 建好的地图 GlobalMap.pcd
+     - 不用轮速、不用 IMU、不用全局重定位（变量降到最少）
+     - 初始位姿设在原点（回放建图用的同一个 bag 时，起点就是地图原点）
+     跑通后再逐步打开 IMU / 轮速。
+     ============================================================ -->
+<launch>
+  <!-- ===== 对接你的设备：话题与坐标系 ===== -->
+  <arg name="nodelet_manager" default="hdl_nodelet_manager" />
+  <arg name="points_topic" default="/rear/ouster/points" />
+  <arg name="imu_topic" default="/rear/ouster/imu" />
+  <!-- 后雷达/后 IMU 与估计状态刚性连接，不把后 IMU 当成前车体 IMU。 -->
+  <arg name="odom_child_frame_id" default="rear_os_sensor" />
+  <arg name="start_vehicle_tf" default="true" />
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf" />
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch" if="$(arg start_vehicle_tf)">
+    <arg name="urdf_file" value="$(arg urdf_file)" />
+  </include>
+
+  <!-- ===== 第一版先全部关掉，降低变量 ===== -->
+  <arg name="use_imu" default="false" />
+  <arg name="use_global_localization" default="true" />
+  <!-- 车辆里程计预测默认关闭；确认 vehicle_odom -> base_link 正常后可从命令行开启 -->
+  <arg name="enable_robot_odometry_prediction" default="false" />
+  <arg name="use_vehicle_odom_tf" default="$(arg enable_robot_odometry_prediction)" />
+  <arg name="invert_imu_acc" default="false" />
+  <arg name="invert_imu_gyro" default="false" />
+  <!-- 与 vehicle_can/vehicle_odometry.launch 发布的父坐标系保持一致 -->
+  <arg name="robot_odom_frame_id" default="vehicle_odom" />
+  <arg name="plot_estimation_errors" value="false" />
+  <arg name="relocalize_max_num_candidates" default="5" />
+
+  <!-- 唯一公共位姿/TF 发布者：使用同一时刻的铰接 TF 将后雷达位姿转为前轴位姿。 -->
+  <include file="$(find vehicle_tf)/launch/rear_pose_to_base.launch">
+    <arg name="rear_frame" value="$(arg odom_child_frame_id)" />
+    <arg name="use_vehicle_odom" value="$(arg use_vehicle_odom_tf)" />
+    <arg name="vehicle_odom_frame" value="$(arg robot_odom_frame_id)" />
+    <arg name="initialpose_output_topic" value="/localization/rear/initialpose" />
+  </include>
+
+  <!-- ===== 你的地图文件 ===== -->
+  <arg name="globalmap_pcd" default="/home/hjy/桌面/pcd文件/1/GlobalMap.pcd" />
+
+  <!-- 全局重定位（默认关）。关闭时用下面的 init_pose 作为初始位姿 -->
+  <include file="$(find hdl_global_localization)/launch/hdl_global_localization.launch" if="$(arg use_global_localization)" />
+
+  <!-- nodelet 管理器（独立命名，不和 ouster 驱动冲突）-->
+  <node pkg="nodelet" type="nodelet" name="$(arg nodelet_manager)" args="manager" output="screen"/>
+
+  <!-- 地图服务：加载 pcd 全局地图 -->
+  <node pkg="nodelet" type="nodelet" name="globalmap_server_nodelet" args="load hdl_localization/GlobalmapServerNodelet $(arg nodelet_manager)">
+    <param name="globalmap_pcd" value="$(arg globalmap_pcd)" />
+    <param name="convert_utm_to_local" value="true" />
+    <param name="downsample_resolution" value="0.2" />
+  </node>
+
+  <!-- 定位主节点 -->
+  <node pkg="nodelet" type="nodelet" name="hdl_localization_nodelet" args="load hdl_localization/HdlLocalizationNodelet $(arg nodelet_manager)">
+    <remap from="/velodyne_points" to="$(arg points_topic)" />
+    <remap from="/gpsimu_driver/imu_data" to="$(arg imu_topic)" />
+    <remap from="/odom" to="/localization/rear/odom" />
+    <remap from="/initialpose" to="/localization/rear/initialpose" />
+    <param name="odom_child_frame_id" value="$(arg odom_child_frame_id)" />
+    <!-- 后雷达已有 URDF 父节点，禁止算法再发布 map->rear_os_sensor 形成双父节点。 -->
+    <param name="publish_tf" value="false" />
+
+    <!-- IMU（第一版关）-->
+    <param name="use_imu" value="$(arg use_imu)" />
+    <param name="invert_acc" value="$(arg invert_imu_acc)" />
+    <param name="invert_gyro" value="$(arg invert_imu_gyro)" />
+    <param name="cool_time_duration" value="2.0" />
+
+    <!-- 轮速预测（第一版关，以后打开）-->
+    <param name="enable_robot_odometry_prediction" value="$(arg enable_robot_odometry_prediction)" />
+    <param name="robot_odom_frame_id" value="$(arg robot_odom_frame_id)" />
+
+    <!-- NDT 配准参数（巷道环境默认值可用，后续可调）-->
+    <param name="reg_method" value="NDT_OMP" />
+    <param name="ndt_neighbor_search_method" value="DIRECT7" />
+    <param name="ndt_neighbor_search_radius" value="2.0" />
+    <param name="ndt_resolution" value="1.0" />
+    <param name="downsample_resolution" value="0.2" />
+
+    <!-- 初始位姿：设原点。回放建图同一个 bag 时起点即地图原点，最稳 -->
+    <param name="specify_init_pose" value="true" />
+    <param name="init_pos_x" value="0.0" />
+    <param name="init_pos_y" value="0.0" />
+    <param name="init_pos_z" value="0.0" />
+    <param name="init_ori_w" value="1.0" />
+    <param name="init_ori_x" value="0.0" />
+    <param name="init_ori_y" value="0.0" />
+    <param name="init_ori_z" value="0.0" />
+
+    <param name="use_global_localization" value="$(arg use_global_localization)" />
+    <param name="relocalize_max_num_candidates" value="$(arg relocalize_max_num_candidates)" />
+  </node>
+
+  <node pkg="hdl_localization" type="plot_status.py" name="plot_estimation_errors" if="$(arg plot_estimation_errors)" />
+</launch>

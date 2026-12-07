@@ -1,0 +1,17 @@
+std_msgs/Header header
+bool enabled
+bool trajectory_valid
+bool pose_valid
+bool vehicle_state_valid
+bool reached_goal
+uint32 closest_index
+uint32 target_index
+float32 lateral_error_m
+float32 heading_error_rad
+float32 lookahead_distance_m
+float32 remaining_distance_m
+float32 target_articulation_angle_deg
+float32 actual_articulation_angle_deg
+float32 target_speed_kph
+string state
+string fault_reason

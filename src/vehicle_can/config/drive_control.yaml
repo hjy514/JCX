@@ -1,0 +1,135 @@
+# 3 立方电动铲运机无人驾驶 CAN4 行走控制发送协议。
+# 发送字段以新版“3立方电动铲运机通讯协议（无人驾驶）(2)(1).xlsx”
+# 的“无人驾驶远程内容（控制指令）”sheet 为准，未混用 AD/REMOTE sheet。
+#
+# 这个文件只定义发送报文、标定值和失效策略。接收解析仍由
+# config/vehicle.yaml 定义。当前逻辑 can4 对应物理口 can_back_4，是无人驾驶总线，同时用于
+# 接收 MCU/VCU 转发数据和向 VCU 发送行走指令。
+
+interface:
+  logical_channel: can4
+  channel: can_back_4
+  bitrate: 250000
+
+runtime:
+  send_period_ms: 20
+  command_timeout_ms: 200
+  send_timeout_sec: 0.01
+  shutdown_frame_repetitions: 3
+  # 联调确认反馈节点已正常后可改为 true。
+  require_feedback_before_arm: false
+  feedback_timeout_ms: 350
+
+topics:
+  command: /vehicle/drive_command
+  feedback: /vehicle/drive_control/feedback
+  status: /vehicle/drive_control/status
+  arm_service: /vehicle/drive_control/set_armed
+
+control:
+  steering:
+    input_min_percent: -100.0
+    input_max_percent: 100.0
+    raw_min: 0
+    raw_center: 2500
+    raw_max: 5000
+    feedback_deadband_raw: 50
+    inverted: false
+  working_device:
+    # 不控制铲装，但 0x1E6 仍需要周期发送，因此两路固定在中位。
+    boom_neutral_raw: 2500
+    bucket_neutral_raw: 2500
+    reserved_raw: 0
+  throttle:
+    min_percent: 0.0
+    max_percent: 100.0
+    raw_min: 0
+    raw_max: 1000
+  brake:
+    min_percent: 0.0
+    max_percent: 100.0
+    raw_min: 0
+    raw_max: 1000
+  heartbeat:
+    initial_value: 0
+    maximum_value: 255
+    increment: 1
+
+arming:
+  require_neutral: true
+  maximum_throttle_percent: 0.0
+  minimum_brake_percent: 0.0
+
+failsafe:
+  gear: neutral
+  steering_percent: 0.0
+  throttle_percent: 0.0
+  # 实车低速验证前必须核对此值对应的制动强度。
+  brake_percent: 100.0
+  # Remote_state1 的开关请求在失效状态下全部松开。
+  engine_start_switch: false
+  engine_stop_switch: false
+  manual_auto_switch: false
+  power_on_f3_switch: false
+  parking_brake_request: false
+  emergency_stop: false
+  gear_up_request: false
+  gear_down_request: false
+  # 失效保护时松开所有灯光和喇叭开关请求。
+  front_light_switch: false
+  rear_light_switch: false
+  high_low_beam_switch: false
+  left_turn_light_request: false
+  right_turn_light_request: false
+  reverse_light_request: false
+  horn_request: false
+
+tx_frames:
+  switch_command:
+    id: 0x1E5
+    extended: false
+    dlc: 8
+    period_ms: 20
+    signals:
+      # 新版协议“无人驾驶远程内容（控制指令）”Remote_state1。
+      engine_start_switch:    {start_bit: 0,  length: 1}
+      engine_stop_switch:     {start_bit: 1,  length: 1}
+      neutral_request:       {start_bit: 3,  length: 1}
+      manual_auto_switch:     {start_bit: 4,  length: 1}
+      front_light_switch:    {start_bit: 8,  length: 1}
+      rear_light_switch:     {start_bit: 9,  length: 1}
+      high_low_beam_switch:  {start_bit: 10, length: 1}
+      power_on_f3_switch:     {start_bit: 16, length: 1}
+      emergency_stop:        {start_bit: 17, length: 1}
+      parking_brake_request: {start_bit: 18, length: 1}
+      gear_up_request:       {start_bit: 19, length: 1}
+      gear_down_request:     {start_bit: 20, length: 1}
+      left_turn_light_request:  {start_bit: 21, length: 1}
+      right_turn_light_request: {start_bit: 22, length: 1}
+      reverse_light_request:    {start_bit: 23, length: 1}
+      horn_request:             {start_bit: 24, length: 1}
+      forward_request:       {start_bit: 25, length: 1}
+      reverse_request:       {start_bit: 26, length: 1}
+      alive_counter:         {start_bit: 32, length: 8}
+
+  joystick_command:
+    id: 0x1E6
+    extended: false
+    dlc: 8
+    period_ms: 20
+    signals:
+      steering_raw: {start_bit: 0,  length: 16}
+      boom_raw:     {start_bit: 16, length: 16}
+      bucket_raw:   {start_bit: 32, length: 16}
+      reserved_raw: {start_bit: 48, length: 16}
+
+  pedal_command:
+    id: 0x1E7
+    extended: false
+    dlc: 8
+    period_ms: 20
+    signals:
+      throttle_raw:  {start_bit: 0,  length: 16}
+      brake_raw:     {start_bit: 16, length: 16}
+      reserved_1_raw: {start_bit: 32, length: 16}
+      reserved_2_raw: {start_bit: 48, length: 16}

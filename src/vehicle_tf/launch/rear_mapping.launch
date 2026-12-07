@@ -1,0 +1,51 @@
+<launch>
+  <arg name="start_driver" default="true"/>
+  <arg name="start_vehicle_tf" default="true"/>
+  <arg name="start_can" default="true"/>
+  <arg name="use_vehicle_odom_tf" default="false"/>
+  <arg name="sensor_ip" default="192.168.1.201"/>
+  <arg name="local_ip" default="192.168.1.237"/>
+  <arg name="timestamp_mode" default="TIME_FROM_ROS_TIME"/>
+  <arg name="points_topic" default="/rear/ouster/points"/>
+  <arg name="imu_topic" default="/rear/ouster/imu"/>
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="vcu_channel" default="can_vcu_3"/>
+  <arg name="back_channel" default="can_back_4"/>
+  <arg name="lio_config" default="$(find liorf)/config/lio_sam_ouster.yaml"/>
+
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch" if="$(arg start_vehicle_tf)">
+    <arg name="urdf_file" value="$(arg urdf_file)"/>
+  </include>
+  <include file="$(find vehicle_tf)/launch/rear_sensor.launch" if="$(arg start_driver)">
+    <arg name="sensor_ip" value="$(arg sensor_ip)"/>
+    <arg name="local_ip" value="$(arg local_ip)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+  </include>
+  <include file="$(find vehicle_can)/launch/multi_can_receivers.launch" if="$(arg start_can)">
+    <arg name="channel_can3" value="$(arg vcu_channel)"/>
+    <arg name="channel_can4" value="$(arg back_channel)"/>
+  </include>
+
+  <!-- 只复用原算法参数；车辆几何不从该 YAML 读取，内部 IMU 外参启动前由 TF 覆盖。 -->
+  <rosparam file="$(arg lio_config)" command="load"/>
+  <param name="/liorf/pointCloudTopic" value="$(arg points_topic)"/>
+  <param name="/liorf/imuTopic" value="$(arg imu_topic)"/>
+  <param name="/liorf/lidarFrame" value="rear_os_sensor"/>
+  <param name="/liorf/baselinkFrame" value="rear_os_sensor"/>
+  <param name="/liorf/odometryFrame" value="mapping_odom"/>
+  <param name="/liorf/mapFrame" value="map"/>
+  <param name="/liorf/imuType" value="0"/>
+  <param name="/liorf/useImuHeadingInitialization" value="false"/>
+  <!-- 当前无 GPS 模块，原 LIO 的 map->odom 本来就是单位变换。 -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="mapping_world_alias"
+        args="0 0 0 0 0 0 1 map mapping_odom"/>
+  <include file="$(find vehicle_tf)/launch/rear_pose_to_base.launch">
+    <arg name="input_topic" value="/liorf/mapping/odometry"/>
+    <arg name="use_vehicle_odom" value="$(arg use_vehicle_odom_tf)"/>
+    <!-- 旧算法 child_frame_id 写死为 odom_mapping，实际 pose 是 lidarFrame。 -->
+    <arg name="strict_child_frame" value="false"/>
+    <arg name="use_source_covariance" value="false"/>
+  </include>
+  <node pkg="vehicle_tf" type="start_rear_mapping" name="start_rear_mapping"
+        output="screen" required="true"/>
+</launch>

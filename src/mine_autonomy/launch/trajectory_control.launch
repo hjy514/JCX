@@ -1,0 +1,19 @@
+<launch>
+  <arg name="route_file" default="$(find mine_autonomy)/config/routes/demo_s_route.yaml"/>
+  <arg name="control_config" default="$(find mine_autonomy)/config/trajectory_control.yaml"/>
+
+  <node pkg="mine_autonomy"
+        type="route_publisher_node"
+        name="route_publisher_node"
+        output="screen">
+    <param name="route_file" value="$(arg route_file)"/>
+  </node>
+
+  <node pkg="mine_autonomy"
+        type="trajectory_controller_node"
+        name="trajectory_controller_node"
+        output="screen">
+    <param name="config" value="$(arg control_config)"/>
+  </node>
+</launch>
+

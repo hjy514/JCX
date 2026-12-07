@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Convert a rigid rear-sensor pose into front-axle pose using timestamped TF."""
+import math
+import numpy as np
+import rospy
+import tf2_ros
+from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped
+from nav_msgs.msg import Odometry
+from vehicle_tf.pose_math import pose_matrix, front_pose, fill_pose, inverse_rigid, offset_covariance
+
+
+class RearPoseToBase:
+    def __init__(self):
+        self.base_frame = rospy.get_param("~base_frame", "base_link")
+        self.rear_frame = rospy.get_param("~rear_frame", "rear_os_sensor")
+        self.world_frame = rospy.get_param("~world_frame", "map")
+        self.vehicle_odom_frame = rospy.get_param("~vehicle_odom_frame", "vehicle_odom")
+        self.use_vehicle_odom = rospy.get_param("~use_vehicle_odom", False)
+        self.strict_child = rospy.get_param("~strict_child_frame", True)
+        self.use_covariance = rospy.get_param("~use_source_covariance", True)
+        self.timeout = rospy.Duration(float(rospy.get_param("~tf_timeout", 0.15)))
+        self.buffer = tf2_ros.Buffer()
+        self.listener = tf2_ros.TransformListener(self.buffer)
+        self.broadcaster = tf2_ros.TransformBroadcaster()
+        self.publisher = rospy.Publisher(rospy.get_param("~output_topic", "/odom"),
+                                         Odometry, queue_size=10)
+        self.control_publisher = rospy.Publisher("/localization/odometry", Odometry, queue_size=10)
+        self.subscriber = rospy.Subscriber(
+            rospy.get_param("~input_topic", "/localization/rear/odom"),
+            Odometry, self.on_odometry, queue_size=10,
+        )
+        initial_topic = rospy.get_param("~initialpose_output_topic", "")
+        if initial_topic:
+            self.initial_publisher = rospy.Publisher(initial_topic, PoseWithCovarianceStamped, queue_size=1)
+            self.initial_subscriber = rospy.Subscriber("/initialpose", PoseWithCovarianceStamped,
+                                                       self.on_initialpose, queue_size=1)
+
+    def lookup_matrix(self, target, source, stamp):
+        if target == source:
+            return np.eye(4)
+        transform = self.buffer.lookup_transform(target, source, stamp, self.timeout).transform
+        return pose_matrix(transform.translation, transform.rotation)
+
+    def on_odometry(self, message):
+        if (not message.header.frame_id or message.header.stamp == rospy.Time()
+                or (self.strict_child and message.child_frame_id != self.rear_frame)):
+            rospy.logwarn_throttle(2.0, "Rear pose: missing timestamp or unexpected frame")
+            return
+        stamp = message.header.stamp
+        try:
+            # Never fall back to the latest articulation angle for an older scan.
+            base_from_rear = self.lookup_matrix(self.base_frame, self.rear_frame, stamp)
+            world_from_input = self.lookup_matrix(self.world_frame, message.header.frame_id, stamp)
+            world_from_rear = world_from_input.dot(
+                pose_matrix(message.pose.pose.position, message.pose.pose.orientation))
+            world_from_base = front_pose(world_from_rear, base_from_rear)
+            tf_matrix = world_from_base
+            tf_child = self.base_frame
+            if self.use_vehicle_odom:
+                odom_from_base = self.lookup_matrix(self.vehicle_odom_frame, self.base_frame, stamp)
+                tf_matrix = world_from_base.dot(inverse_rigid(odom_from_base))
+                tf_child = self.vehicle_odom_frame
+        except (tf2_ros.TransformException, ValueError) as error:
+            rospy.logwarn_throttle(2.0, "Rear pose conversion waiting for TF: %s", error)
+            return
+        result = Odometry()
+        result.header.stamp = stamp
+        result.header.frame_id = self.world_frame
+        result.child_frame_id = self.base_frame
+        fill_pose(result.pose.pose, world_from_base)
+        covariance = message.pose.covariance
+        if (self.use_covariance and message.header.frame_id == self.world_frame
+                and all(math.isfinite(v) for v in covariance) and any(covariance)):
+            result.pose.covariance = offset_covariance(
+                covariance, world_from_base[:3, 3] - world_from_rear[:3, 3])
+        else:
+            # HDL leaves covariance unset; LIO encodes flags in this field.
+            result.pose.covariance = (np.eye(6) * 1e6).reshape(36).tolist()
+        # A rear-body twist is not a front-body twist across a moving joint.
+        result.twist.covariance = (np.eye(6) * 1e6).reshape(36).tolist()
+        output_tf = TransformStamped()
+        output_tf.header = result.header
+        output_tf.child_frame_id = tf_child
+        tf_pose = Odometry().pose.pose
+        fill_pose(tf_pose, tf_matrix)
+        output_tf.transform.translation.x = tf_pose.position.x
+        output_tf.transform.translation.y = tf_pose.position.y
+        output_tf.transform.translation.z = tf_pose.position.z
+        output_tf.transform.rotation = tf_pose.orientation
+        self.broadcaster.sendTransform(output_tf)
+        self.publisher.publish(result)
+        self.control_publisher.publish(result)
+
+    def on_initialpose(self, message):
+        if not message.header.frame_id:
+            return
+        stamp = message.header.stamp if message.header.stamp != rospy.Time() else rospy.Time.now()
+        try:
+            base_from_rear = self.lookup_matrix(self.base_frame, self.rear_frame, stamp)
+            world_from_input = self.lookup_matrix(self.world_frame, message.header.frame_id, stamp)
+            world_from_base = world_from_input.dot(
+                pose_matrix(message.pose.pose.position, message.pose.pose.orientation))
+            world_from_rear = world_from_base.dot(base_from_rear)
+        except (tf2_ros.TransformException, ValueError) as error:
+            rospy.logwarn("Cannot convert front-axle initial pose: %s", error)
+            return
+        result = PoseWithCovarianceStamped()
+        result.header.stamp = stamp
+        result.header.frame_id = self.world_frame
+        fill_pose(result.pose.pose, world_from_rear)
+        # HDL initialization only consumes the pose, not covariance.
+        self.initial_publisher.publish(result)
+
+
+if __name__ == "__main__":
+    rospy.init_node("rear_pose_to_base")
+    node = RearPoseToBase()
+    rospy.spin()

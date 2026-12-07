@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Ideal simulation plant + virtual raw CAN + IMUs; never opens SocketCAN."""
+import copy
+from dataclasses import fields, replace
+import math
+import threading
+
+import numpy as np
+import rospy
+import tf2_ros
+from gazebo_msgs.msg import ModelState
+from gazebo_msgs.srv import GetModelProperties
+from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu
+from vehicle_can.drive_protocol import DriveCommandValues, DriveProtocol, GEAR_NEUTRAL
+from vehicle_can.msg import DriveCommand, CanFrame, DriveControlStatus
+from vehicle_can.virtual_vehicle import VirtualVehicleModel
+from vehicle_sim.geometry import load_geometry, load_internal_geometry, matrix, front_yaw_rate
+from vehicle_tf.pose_math import fill_pose
+
+
+class ArticulatedPlant:
+    PERIODS = {"vcu_state_1": .1, "vcu_state_4": .5, "vcu_state_14": .05,
+               "vehicle_inclinometer": .1, "steering_encoder": .1, "mcu_state_1": .01,
+               "drive_switch_feedback": .1, "drive_joystick_feedback": .1,
+               "drive_pedal_feedback": .1}
+
+    def __init__(self):
+        self.geometry = load_geometry(rospy.get_param("~truth_urdf_file"))
+        self.lidar_internal, self.imu_internal = load_internal_geometry(rospy.get_param("~metadata_file"))
+        self.protocol = DriveProtocol.from_file(rospy.get_param("~drive_config"))
+        self.model = VirtualVehicleModel(self.protocol, max_speed_kph=40,
+            front_length_m=self.geometry.front_length, rear_length_m=self.geometry.rear_length,
+            steering_encoder_center_deg=rospy.get_param("~encoder_center_deg", 0),
+            steering_encoder_sign=rospy.get_param("~encoder_sign", -1))
+        self.publish_reference = rospy.get_param("~publish_reference_pose", True)
+        self.timeout = float(rospy.get_param("~command_timeout", .5))
+        self.x, self.y, self.yaw = 0., 0., 0.
+        self.height = float(rospy.get_param("~axle_height", .6))
+        self.previous_angle = 0.
+        self.last_stamp = None
+        self.last_command = None
+        self.drive_allowed = False
+        self.last_drive_status = None
+        self.command = DriveCommandValues(enable=True, gear=GEAR_NEUTRAL)
+        self.lock = threading.Lock()
+        self.previous_positions, self.previous_velocities = {}, {}
+        self.noise = np.random.RandomState(42)
+        self.last_frames = {}
+        self.can_publishers = {name: rospy.Publisher("/simulation/%s/raw" % name, CanFrame, queue_size=1000)
+                               for name in ("can3", "can4")}
+        self.models = rospy.Publisher("/gazebo/set_model_state", ModelState, queue_size=20)
+        self.imus = {"front": rospy.Publisher("/front/ouster/imu", Imu, queue_size=200),
+                     "rear": rospy.Publisher("/rear/ouster/imu", Imu, queue_size=200)}
+        self.truth = {name: rospy.Publisher("/simulation/ground_truth/" + name, Odometry, queue_size=20)
+                      for name in ("base", "rear_axle", "rear_sensor")}
+        self.reference = rospy.Publisher("/localization/odometry", Odometry, queue_size=20)
+        self.odom = rospy.Publisher("/odom", Odometry, queue_size=20)
+        self.tf = tf2_ros.TransformBroadcaster()
+        self.static_tf = tf2_ros.StaticTransformBroadcaster()
+        internal_transforms = []
+        for prefix in ("front_", "rear_"):
+            for child, value in (("os_lidar", self.lidar_internal), ("os_imu", self.imu_internal)):
+                item = TransformStamped()
+                item.header.frame_id = prefix + "os_sensor"
+                item.child_frame_id = prefix + child
+                item.header.stamp = rospy.Time.now()
+                pose = Odometry().pose.pose
+                fill_pose(pose, value)
+                item.transform.translation.x, item.transform.translation.y, item.transform.translation.z = value[:3, 3]
+                item.transform.rotation = pose.orientation
+                internal_transforms.append(item)
+        self.static_tf.sendTransform(internal_transforms)
+        self.subscriber = rospy.Subscriber("/vehicle/drive_command/selected", DriveCommand,
+                                           self.on_command, queue_size=20)
+        self.status_subscriber = rospy.Subscriber("/vehicle/drive_control/status", DriveControlStatus,
+                                                  self.on_drive_status, queue_size=20)
+        rospy.wait_for_service("/gazebo/get_model_properties", timeout=30)
+        get_model = rospy.ServiceProxy("/gazebo/get_model_properties", GetModelProperties)
+        for name in ("front_vehicle", "rear_vehicle"):
+            deadline = rospy.Time.now() + rospy.Duration(30)
+            while not rospy.is_shutdown() and not get_model(name).success:
+                if rospy.Time.now() > deadline:
+                    raise RuntimeError("Gazebo model not spawned: " + name)
+                rospy.sleep(.1)
+        self.timer = rospy.Timer(rospy.Duration(.01), self.on_timer)
+        rospy.loginfo("Gazebo ideal plant ready; raw CAN simulation only; reference pose=%s", self.publish_reference)
+
+    def on_command(self, message):
+        try:
+            command = DriveCommandValues(**{field.name: getattr(message, field.name)
+                                            for field in fields(DriveCommandValues)})
+            self.protocol.validate_command(command)
+        except ValueError as error:
+            rospy.logwarn_throttle(2, "Simulation rejected command: %s", error)
+            return
+        with self.lock:
+            self.command, self.last_command = command, rospy.Time.now()
+
+    def on_drive_status(self, message):
+        with self.lock:
+            self.drive_allowed = message.dry_run and message.armed and not message.failsafe_active
+            self.last_drive_status = rospy.Time.now()
+
+    def odometry(self, value, stamp, child):
+        result = Odometry()
+        result.header.frame_id = "sim_world"
+        result.header.stamp = stamp
+        result.child_frame_id = child
+        fill_pose(result.pose.pose, value)
+        return result
+
+    def move_model(self, name, value, yaw_rate):
+        message = ModelState()
+        message.model_name = name + "_vehicle"
+        message.reference_frame = "world"
+        fill_pose(message.pose, value)
+        message.twist.angular.z = yaw_rate
+        self.models.publish(message)
+
+    def publish_imu(self, name, sensor_pose, omega, stamp, dt):
+        position = sensor_pose[:3, 3]
+        previous = self.previous_positions.get(name, position)
+        velocity = (position - previous) / dt
+        acceleration = (velocity - self.previous_velocities.get(name, velocity)) / dt
+        self.previous_positions[name] = position.copy()
+        self.previous_velocities[name] = velocity
+        value = Imu()
+        value.header.frame_id = name + "_os_imu"
+        value.header.stamp = stamp
+        value.orientation.w = 1
+        value.orientation_covariance[0] = -1  # Like the real Ouster 6-axis IMU.
+        acc = sensor_pose[:3, :3].T.dot(acceleration + np.array([0, 0, 9.81]))
+        gyro = sensor_pose[:3, :3].T.dot(np.array([0, 0, omega]))
+        acc += self.noise.normal(0, .01, 3)
+        gyro += self.noise.normal(0, .001, 3)
+        value.linear_acceleration.x, value.linear_acceleration.y, value.linear_acceleration.z = acc
+        value.angular_velocity.x, value.angular_velocity.y, value.angular_velocity.z = gyro
+        value.linear_acceleration_covariance = (np.eye(3)*.0001).reshape(9).tolist()
+        value.angular_velocity_covariance = (np.eye(3)*.000001).reshape(9).tolist()
+        self.imus[name].publish(value)
+
+    def on_timer(self, _event):
+        stamp = rospy.Time.now()
+        if self.last_stamp is None:
+            self.last_stamp = stamp
+            return
+        dt = (stamp - self.last_stamp).to_sec()
+        self.last_stamp = stamp
+        if dt <= 0 or dt > .2:
+            self.previous_positions.clear()
+            self.previous_velocities.clear()
+            return
+        with self.lock:
+            command = self.command
+            age = (stamp - self.last_command).to_sec() if self.last_command else float("inf")
+            drive_allowed = self.drive_allowed and self.last_drive_status is not None and (
+                stamp - self.last_drive_status).to_sec() < .5
+        if not drive_allowed or age > self.timeout or command.emergency_stop:
+            command = DriveCommandValues(enable=True, gear=GEAR_NEUTRAL, brake_percent=100)
+        # Positive steering command is left; the measured rear-relative-front
+        # articulation theta used by vehicle_tf is positive to the right.
+        actuator_command = replace(command, steering_percent=-command.steering_percent)
+        state = self.model.step(actuator_command, dt)
+        can_angle = state.articulation_angle_deg
+        angle = math.radians(self.geometry.angle_sign * can_angle + self.geometry.angle_offset_deg)
+        angle_rate = math.radians(self.geometry.angle_sign * (can_angle - self.previous_angle)) / dt
+        self.previous_angle = can_angle
+        omega = front_yaw_rate(state.signed_speed_mps, angle, angle_rate,
+                               self.geometry.front_length, self.geometry.rear_length)
+        middle_yaw = self.yaw + .5*omega*dt
+        self.x += state.signed_speed_mps * math.cos(middle_yaw)*dt
+        self.y += state.signed_speed_mps * math.sin(middle_yaw)*dt
+        self.yaw += omega*dt
+        front = matrix((self.x, self.y, self.height), (0, 0, self.yaw))
+        rear = front.dot(self.geometry.rear_from_front(angle))
+        front_sensor = front.dot(self.geometry.front_sensor)
+        rear_sensor = rear.dot(self.geometry.rear_sensor)
+        self.move_model("front", front, omega)
+        self.move_model("rear", rear, omega + angle_rate)
+        self.publish_imu("front", front_sensor.dot(self.imu_internal), omega, stamp, dt)
+        self.publish_imu("rear", rear_sensor.dot(self.imu_internal), omega + angle_rate, stamp, dt)
+        base_odom = self.odometry(front, stamp, "base_link")
+        base_odom.twist.twist.linear.x = state.signed_speed_mps
+        base_odom.twist.twist.angular.z = omega
+        self.truth["base"].publish(base_odom)
+        self.truth["rear_axle"].publish(self.odometry(rear, stamp, "rear_axle"))
+        self.truth["rear_sensor"].publish(self.odometry(rear_sensor, stamp, "rear_os_sensor"))
+        if self.publish_reference:
+            reference = copy.deepcopy(base_odom)
+            reference.header.frame_id = "map"
+            self.reference.publish(reference)
+            self.odom.publish(reference)
+            transform = TransformStamped()
+            transform.header = reference.header
+            transform.child_frame_id = "base_link"
+            transform.transform.translation.x, transform.transform.translation.y, transform.transform.translation.z = front[:3, 3]
+            transform.transform.rotation = reference.pose.pose.orientation
+            self.tf.sendTransform(transform)
+        # Inclinometer feedback is level in this flat-world ideal model.
+        state = replace(state, vehicle_tilt_x_deg=0, vehicle_tilt_y_deg=0)
+        for name, frame in self.model.frames(command, state).items():
+            now = stamp.to_sec()
+            if now - self.last_frames.get(name, -1e9) < self.PERIODS[name]:
+                continue
+            self.last_frames[name] = now
+            value = CanFrame()
+            value.header.stamp = stamp
+            value.header.frame_id = value.channel = frame.channel
+            value.id, value.is_extended = frame.arbitration_id, frame.is_extended
+            value.dlc, value.data = len(frame.data), list(frame.data)
+            self.can_publishers[frame.channel].publish(value)
+
+
+if __name__ == "__main__":
+    rospy.init_node("articulated_plant")
+    plant = ArticulatedPlant()
+    rospy.spin()

@@ -1,0 +1,95 @@
+vehicle_can/scripts 节点说明
+===============================
+
+1. can_receiver_node
+   作用：从一个 Linux SocketCAN 接口（can_vcu_3 或 can_back_4）接收原始 CAN 报文。
+   输出：vehicle_can/CanFrame，如 /can/can_vcu_3/raw 或 /can/can_back_4/raw。
+   备注：每个物理 CAN 接口只应启动一个该接收节点。
+
+2. vehicle_parser_node
+   作用：按 config/vehicle.yaml 解析通用车辆状态。
+   输入：/can/.../raw（vehicle_can/CanFrame）。
+   输出：车速、挡位、停车制动阀实际状态、钥匙/Start/喇叭/驻车按键、手动/遥控状态、整车倾角、
+         编码器角度、制动压力、电机状态、/vehicle/state 和单项状态话题。
+   用途：车辆状态监控、定位和里程计链路。
+
+3. vehicle_drive_feedback_node
+   作用：专门解析无人驾驶行走控制反馈。
+   输入：/can/can_back_4/raw（逻辑通道 can4）。
+   解析：0x18148011、0x18158011、0x18168011（扩展帧）。
+   输出：/vehicle/drive_control/feedback
+         （vehicle_can/DriveControlFeedback）。
+
+4. vehicle_drive_control_node
+   作用：将人可读的无人控制指令转换为 VCU CAN 报文。
+   输入：/vehicle/drive_command（行走、发动机启停、手动/自动切换、F3、挡位加减、灯光、喇叭）。
+   发送：0x1E5、0x1E6、0x1E7（标准帧），周期 20 ms。
+   备注：灯光与挡位/生命信号共用 0x1E5，不能再启第二个节点发同一 ID。
+   状态：/vehicle/drive_control/status。
+   解锁：/vehicle/drive_control/set_armed。
+   安全：默认未解锁、支持 dry-run、指令超时后进入失效状态。
+
+5. vehicle_monitor_ui
+   作用：独立 PyQt5 只读监控界面。
+   输入：/vehicle/state、/vehicle/drive_control/feedback、
+         /vehicle/drive_control/status、/vehicle/drive_command 和两路 raw 话题。
+   显示：整路 CAN 频率，以及每个状态量对应 CAN ID 的实际接收频率。
+   输出：无。不打开 SocketCAN、不发指令、不调用解锁服务。
+   启动：roslaunch vehicle_can vehicle_monitor_ui.launch
+
+6. vehicle_virtual_can_node
+   作用：无CAN硬件时，根据/vehicle/drive_command生成虚拟CAN3 VCU和CAN4反馈原始帧。
+   输入：/vehicle/drive_command。
+   输出：/can/can_vcu_3/raw、/can/can_back_4/raw。
+   安全：不访问SocketCAN，仅允许在virtual_vehicle_test.launch中使用。
+
+7. vehicle_odometry_node
+   作用：融合 /vehicle/signed_twist 和 IMU 角速度，积分得到平面里程计。   这个消息类型是ros自带的  没有自定义消息类型
+   输入：/vehicle/signed_twist、/front/ouster/imu。
+   输出：/vehicle/odometry、/vehicle/odometry_valid 和 TF。
+
+8. sim_speed_publisher
+   作用：无 CAN 设备时模拟带方向的车速。
+   输出：/vehicle/signed_twist。
+   用途：仅用于定位/里程计联调，实车运行时不与 vehicle_parser_node
+         的真实车速输出同时使用。   这个没啥用了   虚拟测试时候使用的
+
+9. vehicle_drive_command_mux_node
+   作用：在 RQT 人工指令和自动车速闭环指令中只选一路发给底层。
+   人工输入：/vehicle/drive_command。
+   自动输入：/vehicle/drive_command/automatic。
+   唯一输出：/vehicle/drive_command/selected。
+   切换：/vehicle/drive_command_mux/select_auto（true=自动，false=人工）。
+   安全：切换来源时强制取消当前解锁（armed=false），切换后必须重新软件解锁。
+
+10. vehicle_speed_controller_node
+    作用：用 CAN3 VCU 实际车速做 PI 闭环，自动计算互锁的油门/刹车百分比。
+    输入：/vehicle/speed_control/command、/vehicle/state。
+    输出：/vehicle/drive_command/automatic、/vehicle/speed_control/status。
+    参数：config/speed_control.yaml。
+    安全：目标或车速超时、方向无效时输出 enable=false，底层进入失效制动。
+
+主要数据流
+------------
+
+状态接收：
+can_vcu_3 -> can_receiver_node -> /can/can_vcu_3/raw -> vehicle_parser_node（逻辑 can3，VCU 数据）
+can_back_4 -> can_receiver_node -> /can/can_back_4/raw -> vehicle_parser_node（逻辑 can4，MCU 转发）
+
+行走和灯光控制：
+RQT -> /vehicle/drive_command --------------------\
+                                                     -> command_mux
+车速闭环 -> /vehicle/drive_command/automatic --------/       \
+                                                        -> /vehicle/drive_command/selected
+                                                        -> vehicle_drive_control_node -> can_back_4 -> VCU
+
+控制反馈：
+CAN4 行走反馈 -> can_receiver_node -> /can/can_back_4/raw -> vehicle_drive_feedback_node
+    -> /vehicle/drive_control/feedback
+
+注意
+----
+
+* scripts/__pycache__ 是 Python 运行缓存，不是 ROS 节点。
+* 同一个 raw 话题可以有多个订阅节点，彼此不会抢占数据。
+* 不要为同一物理 CAN 接口重复启动 can_receiver_node。

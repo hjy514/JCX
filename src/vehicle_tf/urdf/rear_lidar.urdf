@@ -1,0 +1,65 @@
+<?xml version="1.0"?>
+<!-- 前/后雷达与铰接车体的唯一几何配置文件。
+     所有 origin xyz 单位为米，rpy 单位为弧度，R = Rz(yaw) Ry(pitch) Rx(roll)。
+     数据来源：变换矩阵_轴距3.15m.txt；直车参考角 theta=0。
+     前轴至铰接点 1.40 m，铰接点至后轴 1.75 m，沿用三者等高约定。
+     实车反馈：车辆向右转时 CAN 铰接角为负。本次试验将其反向映射到 TF 关节角。
+     因 y_rear = -1.75*sin(theta)，TF 正角使后轴相对前车体向右偏，故试用 articulation_sign=-1。
+     articulation_sign 必须填写 +1 或 -1，表示 ROS 后车体相对前车体的关节角
+     与 /vehicle/state.articulation_angle_deg 的符号关系；不能从“左转为正”直接推定。
+     articulation_offset_deg 是角度反馈为 0 时，动态关节相对固定安装零位的偏角。
+     三个自定义属性由加载器读取，并在交给 robot_state_publisher 前移除。 -->
+<robot name="vehicle_sensor_tf" calibration_ready="true"
+       articulation_sign="-1" articulation_offset_deg="0.0">
+  <!-- 根坐标系为前轴；其地图位姿由后雷达位姿转换节点发布。 -->
+  <link name="base_link"/>
+  <!-- 前后设备显式命名；外参数值不随名称迁移改变。 -->
+  <link name="front_os_sensor"/>
+  <link name="articulation_front"/>
+  <link name="articulation_rear"/>
+  <link name="rear_axle"/>
+  <link name="rear_os_sensor"/>
+
+  <!-- 前雷达感知外参，由旧定位 launch 迁入，RPY 单位 rad。
+       原始 XYZ (mm): -911.40 0.49 1438.00；RPY (deg): -3.2072 2.3026 2.2287。 -->
+  <joint name="front_axle_to_front_lidar" type="fixed">
+    <parent link="base_link"/>
+    <child link="front_os_sensor"/>
+    <origin xyz="-0.9114 0.00049 1.438"
+            rpy="-0.05597619976996213 0.040187951356421434 0.03889815303919762"/>
+  </joint>
+
+  <!-- base_link_from_hinge_link：铰接点位于前轴后方 1.40 m。 -->
+  <joint name="front_axle_to_articulation" type="fixed">
+    <parent link="base_link"/>
+    <child link="articulation_front"/>
+    <origin xyz="-1.4 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- 两个铰接坐标系同原点；后车体相对前车体绕局部 z 轴转动。
+       若实际铰接轴不竖直，应根据机械结构修改 axis/固定安装姿态。 -->
+  <joint name="articulation_joint" type="continuous">
+    <parent link="articulation_front"/>
+    <child link="articulation_rear"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+
+  <!-- 后轴固定于后车体，在后侧铰接坐标系中位于 x=-1.75 m。 -->
+  <joint name="articulation_to_rear_axle" type="fixed">
+    <parent link="articulation_rear"/>
+    <child link="rear_axle"/>
+    <origin xyz="-1.75 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- rear_axle_link_from_rear_os_sensor；保留完整标定旋转。
+       RPY (deg): 1.572140824 0.176065424 176.677421579。
+       不额外叠加 180 度：后向安装旋转已包含在本标定中。 -->
+  <joint name="rear_axle_to_lidar" type="fixed">
+    <parent link="rear_axle"/>
+    <child link="rear_os_sensor"/>
+    <origin xyz="-2.174036646197 0.068461494923 1.300000000000"
+            rpy="0.027439033681 0.003072921351 3.083602720483"/>
+  </joint>
+  <!-- rear_os_sensor 到 rear_os_lidar/rear_os_imu 由后雷达驱动发布。 -->
+</robot>

@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Translate valid, timestamped CAN vehicle state into rear joint positions."""
+
+import math
+import rospy
+from sensor_msgs.msg import JointState
+from vehicle_can.msg import VehicleState
+from vehicle_tf.config import load_config
+
+
+class ArticulationJointNode:
+    def __init__(self):
+        self.config = load_config(rospy.get_param("~urdf_file"))
+        self.timeout = float(rospy.get_param("~state_timeout", 0.5))
+        self.future_tolerance = float(rospy.get_param("~future_tolerance", 0.1))
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("state_timeout must be positive and finite")
+        if not math.isfinite(self.future_tolerance) or self.future_tolerance < 0:
+            raise ValueError("future_tolerance must be nonnegative and finite")
+        self.publisher = rospy.Publisher("joint_states", JointState, queue_size=20)
+        self.subscriber = rospy.Subscriber(
+            rospy.get_param("~state_topic", "/vehicle/state"),
+            VehicleState, self.on_state, queue_size=20,
+        )
+        rospy.loginfo("Rear articulation TF: sign=%s, offset=%s deg",
+                      self.config.articulation_sign, self.config.articulation_offset_deg)
+
+    def on_state(self, message):
+        if not message.articulation_angle_valid:
+            rospy.logwarn_throttle(2.0, "Rear TF: articulation angle is invalid")
+            return
+        if message.header.stamp == rospy.Time():
+            rospy.logwarn_throttle(2.0, "Rear TF: vehicle state has no timestamp")
+            return
+        age = (rospy.Time.now() - message.header.stamp).to_sec()
+        if not -self.future_tolerance <= age <= self.timeout:
+            rospy.logwarn_throttle(2.0, "Rear TF: stale/future vehicle state (age %.3f s)", age)
+            return
+        try:
+            position = self.config.joint_position(message.articulation_angle_deg)
+        except ValueError as error:
+            rospy.logwarn_throttle(2.0, "Rear TF: %s", error)
+            return
+        joints = JointState()
+        joints.header.stamp = message.header.stamp
+        joints.name = [self.config.joint_name]
+        joints.position = [position]
+        self.publisher.publish(joints)
+
+
+if __name__ == "__main__":
+    rospy.init_node("articulation_joint_node")
+    try:
+        node = ArticulationJointNode()
+        rospy.spin()
+    except (ValueError, OSError) as error:
+        rospy.logfatal("Rear TF configuration: %s", error)
+        raise SystemExit(1)

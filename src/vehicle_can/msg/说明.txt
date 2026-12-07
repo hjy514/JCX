@@ -1,0 +1,11 @@
+CanFrame.msg   这个是can_receiver_node节点发布的消息类型
+
+VehicleState.msg   这个是vehicle_parser_node节点发布的，包含停车制动阀实际状态和有效标志
+
+DriveCommand.msg  人工和自动都使用这个类型；先进入指令选择器，底层只订阅选择后的 /vehicle/drive_command/selected
+SpeedControlCommand.msg  车速闭环目标：使能、方向挡、目标车速和直通的转向百分比
+SpeedControlStatus.msg   车速闭环状态：目标/实际车速、误差、油门、刹车、状态与故障原因
+
+DriveControlFeedback    vehicle_drive_feedback_node发布    vehicle_drive_control_node订阅
+
+DriveControlStatus     vehicle_drive_control_node    监控程序/人工查看

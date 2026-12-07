@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Decode raw CAN frames and publish individual and aggregate vehicle state."""
+
+import os
+from typing import Dict, Tuple
+
+import rospy
+import rospkg
+import yaml
+from geometry_msgs.msg import TwistWithCovarianceStamped
+from std_msgs.msg import Bool, Float32, String
+
+from vehicle_can.msg import CanFrame, VehicleState
+from vehicle_can.motion import VALID_TRAVEL_DIRECTIONS, signed_speed_mps
+from vehicle_can.protocol import Protocol, ProtocolError
+from vehicle_can.steering_control import (
+    SteeringControlError,
+    articulation_angle_from_encoder,
+)
+
+
+class VehicleParserNode:
+    VALID_CURRENT_GEARS = frozenset(("N", "1", "2", "3", "4"))
+    VALID_MANUAL_REMOTE_MODES = frozenset(("MANUAL", "REMOTE"))
+    VALID_KEY_POSITIONS = frozenset(("ACC", "ON", "START"))
+    FLOAT_TOPICS = {
+        "speed": "/vehicle/speed",
+        "steering_pump_pressure": "/vehicle/steering/pump_pressure",
+        "brake_pressure": "/vehicle/brake/pressure",
+        "motor_speed": "/vehicle/motor/speed",
+        "motor_torque": "/vehicle/motor/torque",
+        "vehicle_tilt_x": "/vehicle/tilt/x",
+        "vehicle_tilt_y": "/vehicle/tilt/y",
+        "steering_encoder_angle": "/vehicle/steering/encoder_angle",
+    }
+    BOOL_TOPICS = {
+        "brake_active": "/vehicle/brake/active",
+        "parking_brake_valve_active": "/vehicle/parking_brake/valve_active",
+        "shift_down_button": "/vehicle/shift/down_button",
+        "shift_up_button": "/vehicle/shift/up_button",
+        "start_button": "/vehicle/start/button",
+        "horn_button": "/vehicle/horn/button",
+        "parking_brake_button": "/vehicle/parking_brake/button",
+    }
+    STRING_TOPICS = {
+        "travel_direction": "/vehicle/travel_direction",
+        "manual_remote_mode": "/vehicle/manual_remote_mode",
+        "key_position": "/vehicle/key_position",
+        "current_gear": "/vehicle/current_gear",
+    }
+
+    def __init__(self):
+        default_config = os.path.join(
+            rospkg.RosPack().get_path("vehicle_can"), "config", "vehicle.yaml"
+        )
+        config_path = rospy.get_param("~protocol_file", default_config)
+        self._protocol = Protocol.from_file(config_path)
+        with open(config_path, "r", encoding="utf-8") as stream:
+            document = yaml.safe_load(stream) or {}
+        calibration = document.get("steering_encoder_calibration", {})
+        self._encoder_center_deg = float(calibration.get("center_deg", 0.0))
+        self._encoder_sign = float(calibration.get("sign", -1.0))
+        self._encoder_zero_deadband_deg = float(
+            calibration.get("zero_deadband_deg", 0.1)
+        )
+        # Validate calibration before accepting any CAN traffic.
+        articulation_angle_from_encoder(
+            self._encoder_center_deg,
+            self._encoder_center_deg,
+            self._encoder_sign,
+            self._encoder_zero_deadband_deg,
+        )
+        self._fallback_timeout = float(
+            rospy.get_param("~state_timeout_sec", 0.5)
+        )
+        self._speed_variance = float(rospy.get_param("~speed_variance", 0.25))
+        self._values: Dict[str, Tuple[object, rospy.Time, float]] = {}
+
+        self._float_publishers = {
+            role: rospy.Publisher(topic, Float32, queue_size=10)
+            for role, topic in self.FLOAT_TOPICS.items()
+        }
+        self._bool_publishers = {
+            role: rospy.Publisher(topic, Bool, queue_size=10)
+            for role, topic in self.BOOL_TOPICS.items()
+        }
+        self._string_publishers = {
+            role: rospy.Publisher(topic, String, queue_size=10)
+            for role, topic in self.STRING_TOPICS.items()
+        }
+        self._signed_twist_pub = rospy.Publisher(
+            "/vehicle/signed_twist",
+            TwistWithCovarianceStamped,
+            queue_size=10,
+        )
+        self._state_pub = rospy.Publisher("/vehicle/state", VehicleState, queue_size=10)
+        self._articulation_pub = rospy.Publisher(
+            "/vehicle/steering/articulation_angle", Float32, queue_size=10
+        )
+        raw_topics = rospy.get_param("~raw_topics", None)
+        if raw_topics is None:
+            raw_topics = [rospy.get_param("~raw_topic", "/can/raw")]
+        elif isinstance(raw_topics, str):
+            raw_topics = [raw_topics]
+        if not isinstance(raw_topics, list) or not raw_topics:
+            raise ValueError("~raw_topics must be a non-empty list")
+        raw_topics = [str(topic).strip() for topic in raw_topics]
+        if any(not topic for topic in raw_topics):
+            raise ValueError("~raw_topics must not contain empty topic names")
+        self._subscribers = [
+            rospy.Subscriber(topic, CanFrame, self._on_frame, queue_size=1000)
+            for topic in raw_topics
+        ]
+        self._timer = rospy.Timer(rospy.Duration(0.1), self._on_timer)
+        rospy.loginfo(
+            "Vehicle protocol loaded: %s; inputs: %s",
+            config_path,
+            ", ".join(raw_topics),
+        )
+
+    def _on_frame(self, frame: CanFrame):
+        if frame.is_rtr or frame.is_error:
+            return
+        try:
+            channel = frame.channel or frame.header.frame_id or None
+            decoded = self._protocol.decode(
+                frame.id,
+                bytes(frame.data[: frame.dlc]),
+                frame.is_extended,
+                channel=channel,
+            )
+        except ProtocolError as error:
+            rospy.logwarn_throttle(2.0, "CAN decode failed: %s", error)
+            return
+
+        stamp = frame.header.stamp if frame.header.stamp != rospy.Time() else rospy.Time.now()
+        changed = False
+        speed_updated = False
+        for signal in decoded.values():
+            if (
+                signal.role not in self.FLOAT_TOPICS
+                and signal.role not in self.BOOL_TOPICS
+                and signal.role not in self.STRING_TOPICS
+            ):
+                continue
+            timeout = (
+                max(0.1, signal.period_ms * 3.0 / 1000.0)
+                if signal.period_ms is not None
+                else self._fallback_timeout
+            )
+            self._values[signal.role] = (signal.value, stamp, timeout)
+            changed = True
+            if signal.role in self.BOOL_TOPICS:
+                self._bool_publishers[signal.role].publish(
+                    Bool(data=bool(signal.value))
+                )
+            elif signal.role in self.STRING_TOPICS:
+                self._string_publishers[signal.role].publish(
+                    String(data=str(signal.value))
+                )
+            else:
+                self._float_publishers[signal.role].publish(
+                    Float32(data=float(signal.value))
+                )
+                speed_updated = speed_updated or signal.role == "speed"
+                if signal.role == "steering_encoder_angle":
+                    angle = articulation_angle_from_encoder(
+                        signal.value,
+                        self._encoder_center_deg,
+                        self._encoder_sign,
+                        self._encoder_zero_deadband_deg,
+                    )
+                    self._articulation_pub.publish(Float32(data=angle))
+        if speed_updated:
+            self._publish_signed_twist(stamp)
+        if changed:
+            self._publish_state()
+
+    def _direction_is_valid(self, now: rospy.Time) -> bool:
+        return (
+            self._is_fresh("travel_direction", now)
+            and str(self._value("travel_direction", "INVALID"))
+            in VALID_TRAVEL_DIRECTIONS
+        )
+
+    def _current_gear_is_valid(self, now: rospy.Time) -> bool:
+        return (
+            self._is_fresh("current_gear", now)
+            and str(self._value("current_gear", "INVALID"))
+            in self.VALID_CURRENT_GEARS
+        )
+
+    def _manual_remote_mode_is_valid(self, now: rospy.Time) -> bool:
+        return (
+            self._is_fresh("manual_remote_mode", now)
+            and str(self._value("manual_remote_mode", "INVALID"))
+            in self.VALID_MANUAL_REMOTE_MODES
+        )
+
+    def _key_position_is_valid(self, now: rospy.Time) -> bool:
+        return (
+            self._is_fresh("key_position", now)
+            and str(self._value("key_position", "INVALID"))
+            in self.VALID_KEY_POSITIONS
+        )
+
+    def _publish_signed_twist(self, stamp: rospy.Time):
+        now = rospy.Time.now()
+        if not self._is_fresh("speed", now) or not self._direction_is_valid(now):
+            rospy.logwarn_throttle(
+                2.0,
+                "Signed vehicle speed unavailable: speed or travel direction is invalid/stale",
+            )
+            return
+
+        message = TwistWithCovarianceStamped()
+        message.header.stamp = stamp
+        message.header.frame_id = "base_link"
+        message.twist.twist.linear.x = signed_speed_mps(
+            self._value("speed"),
+            self._value("travel_direction"),
+        )
+        message.twist.covariance[0] = self._speed_variance
+        self._signed_twist_pub.publish(message)
+
+    def _is_fresh(self, role: str, now: rospy.Time) -> bool:
+        value = self._values.get(role)
+        return value is not None and (now - value[1]).to_sec() <= value[2]
+
+    def _group_is_fresh(self, roles, now: rospy.Time) -> bool:
+        return all(self._is_fresh(role, now) for role in roles)
+
+    def _value(self, role: str, default=0.0):
+        return self._values.get(role, (default, rospy.Time(), 0.0))[0]
+
+    def _publish_state(self):
+        now = rospy.Time.now()
+        state = VehicleState()
+        state.header.stamp = now
+        state.header.frame_id = "base_link"
+        state.speed_valid = self._is_fresh("speed", now)
+        state.direction_valid = self._direction_is_valid(now)
+        state.manual_remote_mode_valid = self._manual_remote_mode_is_valid(now)
+        state.key_position_valid = self._key_position_is_valid(now)
+        state.current_gear_valid = self._current_gear_is_valid(now)
+        state.signed_speed_valid = state.speed_valid and state.direction_valid
+        state.brake_valid = self._group_is_fresh(
+            ("brake_active", "brake_pressure"), now
+        )
+        state.parking_brake_valve_valid = self._is_fresh(
+            "parking_brake_valve_active", now
+        )
+        state.controls_valid = self._group_is_fresh(
+            (
+                "parking_brake_valve_active",
+                "shift_down_button",
+                "shift_up_button",
+                "start_button",
+                "horn_button",
+                "parking_brake_button",
+                "travel_direction",
+                "manual_remote_mode",
+                "key_position",
+                "current_gear",
+                "brake_active",
+            ),
+            now,
+        )
+        state.motor_valid = self._group_is_fresh(
+            ("motor_speed", "motor_torque"), now
+        )
+        state.tilt_valid = self._group_is_fresh(
+            ("vehicle_tilt_x", "vehicle_tilt_y"), now
+        )
+        state.steering_encoder_angle_valid = self._is_fresh(
+            "steering_encoder_angle", now
+        )
+        state.articulation_angle_valid = state.steering_encoder_angle_valid
+
+        state.speed_kph = float(self._value("speed"))
+        state.travel_direction = str(
+            self._value("travel_direction", "INVALID")
+        )
+        state.manual_remote_mode = str(
+            self._value("manual_remote_mode", "INVALID")
+        )
+        state.key_position = str(self._value("key_position", "INVALID"))
+        state.current_gear = str(self._value("current_gear", "INVALID"))
+        if state.signed_speed_valid:
+            state.signed_speed_mps = signed_speed_mps(
+                state.speed_kph, state.travel_direction
+            )
+        state.steering_pump_pressure_bar = float(
+            self._value("steering_pump_pressure")
+        )
+        state.brake_active = bool(self._value("brake_active", False))
+        state.parking_brake_valve_active = bool(
+            self._value("parking_brake_valve_active", False)
+        )
+        state.brake_pressure_bar = float(self._value("brake_pressure"))
+        state.shift_down_button_pressed = bool(
+            self._value("shift_down_button", False)
+        )
+        state.shift_up_button_pressed = bool(
+            self._value("shift_up_button", False)
+        )
+        state.start_button_pressed = bool(
+            self._value("start_button", False)
+        )
+        state.horn_button_pressed = bool(
+            self._value("horn_button", False)
+        )
+        state.parking_brake_button_pressed = bool(
+            self._value("parking_brake_button", False)
+        )
+        state.vehicle_tilt_x_deg = float(self._value("vehicle_tilt_x"))
+        state.vehicle_tilt_y_deg = float(self._value("vehicle_tilt_y"))
+        state.steering_encoder_angle_deg = float(
+            self._value("steering_encoder_angle")
+        )
+        if state.articulation_angle_valid:
+            state.articulation_angle_deg = articulation_angle_from_encoder(
+                state.steering_encoder_angle_deg,
+                self._encoder_center_deg,
+                self._encoder_sign,
+                self._encoder_zero_deadband_deg,
+            )
+        state.motor_speed_rpm = float(self._value("motor_speed"))
+        state.motor_torque_nm = float(self._value("motor_torque"))
+        self._state_pub.publish(state)
+
+    def _on_timer(self, _event):
+        self._publish_state()
+
+
+if __name__ == "__main__":
+    rospy.init_node("vehicle_parser_node")
+    try:
+        VehicleParserNode()
+        rospy.spin()
+    except (
+        OSError,
+        ProtocolError,
+        SteeringControlError,
+        KeyError,
+        ValueError,
+        rospkg.ResourceNotFound,
+        yaml.YAMLError,
+    ) as error:
+        rospy.logfatal("Cannot start vehicle parser: %s", error)
+        raise SystemExit(1)

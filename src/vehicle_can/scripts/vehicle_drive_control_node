@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Safely convert typed ROS drive commands into three cyclic CAN frames."""
+
+import os
+import threading
+import time
+
+import can
+import rospy
+import rospkg
+from std_srvs.srv import SetBool, SetBoolResponse
+
+from vehicle_can.drive_protocol import (
+    DriveCommandValues,
+    DriveProtocol,
+    DriveProtocolError,
+)
+from vehicle_can.msg import (
+    DriveCommand,
+    DriveControlFeedback,
+    DriveControlStatus,
+)
+
+
+class VehicleDriveControlNode:
+    def __init__(self):
+        package_path = rospkg.RosPack().get_path("vehicle_can")
+        config_path = rospy.get_param(
+            "~control_config",
+            os.path.join(package_path, "config", "drive_control.yaml"),
+        )
+        self._protocol = DriveProtocol.from_file(config_path)
+        self._channel = str(
+            rospy.get_param("~channel", self._protocol.channel)
+        ).strip()
+        self._dry_run = bool(rospy.get_param("~dry_run", True))
+        if not self._channel:
+            raise ValueError("~channel must not be empty")
+
+        self._lock = threading.RLock()
+        self._latest_command = None
+        self._last_command_time = None
+        self._last_feedback_time = None
+        self._feedback_valid = False
+        self._armed = False
+        self._transmission_started = False
+        self._failsafe_active = False
+        self._alive_counter = int(
+            self._protocol.heartbeat.get("initial_value", 0)
+        )
+        self._last_error = "waiting for a safe command and explicit arm request"
+        self._bus = None
+
+        command_topic = str(
+            rospy.get_param("~command_topic", self._protocol.command_topic)
+        ).strip()
+        feedback_topic = str(
+            rospy.get_param("~feedback_topic", self._protocol.feedback_topic)
+        ).strip()
+        status_topic = str(
+            rospy.get_param("~status_topic", self._protocol.status_topic)
+        ).strip()
+        arm_service = str(
+            rospy.get_param("~arm_service", self._protocol.arm_service)
+        ).strip()
+        if not all((command_topic, feedback_topic, status_topic, arm_service)):
+            raise ValueError("control topic and service names must not be empty")
+
+        if not self._dry_run:
+            self._bus = can.interface.Bus(
+                channel=self._channel, interface="socketcan"
+            )
+        self._status_publisher = rospy.Publisher(
+            status_topic, DriveControlStatus, queue_size=10, latch=True
+        )
+        self._command_subscriber = rospy.Subscriber(
+            command_topic, DriveCommand, self._on_command, queue_size=10
+        )
+        self._feedback_subscriber = rospy.Subscriber(
+            feedback_topic,
+            DriveControlFeedback,
+            self._on_feedback,
+            queue_size=10,
+        )
+        self._arm_server = rospy.Service(
+            arm_service, SetBool, self._on_set_armed
+        )
+        self._timer = rospy.Timer(
+            rospy.Duration(self._protocol.send_period_sec), self._on_timer
+        )
+        rospy.on_shutdown(self.shutdown)
+        self._publish_status(command_fresh=False)
+        rospy.logwarn(
+            "Drive control ready on %s; dry_run=%s. Commands are NOT armed.",
+            self._channel,
+            self._dry_run,
+        )
+
+    def _on_command(self, message: DriveCommand):
+        command = DriveCommandValues(
+            enable=bool(message.enable),
+            gear=int(message.gear),
+            steering_percent=float(message.steering_percent),
+            throttle_percent=float(message.throttle_percent),
+            brake_percent=float(message.brake_percent),
+            engine_start_switch=bool(message.engine_start_switch),
+            engine_stop_switch=bool(message.engine_stop_switch),
+            manual_auto_switch=bool(message.manual_auto_switch),
+            power_on_f3_switch=bool(message.power_on_f3_switch),
+            parking_brake_request=bool(message.parking_brake_request),
+            emergency_stop=bool(message.emergency_stop),
+            gear_up_request=bool(message.gear_up_request),
+            gear_down_request=bool(message.gear_down_request),
+            front_light_switch=bool(message.front_light_switch),
+            rear_light_switch=bool(message.rear_light_switch),
+            high_low_beam_switch=bool(message.high_low_beam_switch),
+            left_turn_light_request=bool(message.left_turn_light_request),
+            right_turn_light_request=bool(message.right_turn_light_request),
+            reverse_light_request=bool(message.reverse_light_request),
+            horn_request=bool(message.horn_request),
+        )
+        try:
+            self._protocol.validate_command(command)
+        except DriveProtocolError as error:
+            with self._lock:
+                self._last_error = "rejected command: {}".format(error)
+            rospy.logerr_throttle(1.0, "%s", self._last_error)
+            return
+
+        if command.throttle_percent > 0.0 and command.brake_percent > 0.0:
+            rospy.logwarn_throttle(
+                1.0,
+                "Throttle and brake requested together; brake has priority",
+            )
+        with self._lock:
+            self._latest_command = command
+            self._last_command_time = rospy.Time.now()
+            if not command.enable and self._armed:
+                self._armed = False
+                self._failsafe_active = True
+                self._last_error = "command enable became false; re-arm required"
+
+    def _on_feedback(self, message: DriveControlFeedback):
+        with self._lock:
+            self._last_feedback_time = rospy.Time.now()
+            self._feedback_valid = bool(message.all_valid)
+
+    def _command_is_fresh(self, now: rospy.Time) -> bool:
+        if self._latest_command is None or self._last_command_time is None:
+            return False
+        age = (now - self._last_command_time).to_sec()
+        return 0.0 <= age <= self._protocol.command_timeout_sec
+
+    def _feedback_is_fresh(self, now: rospy.Time) -> bool:
+        if not self._feedback_valid or self._last_feedback_time is None:
+            return False
+        age = (now - self._last_feedback_time).to_sec()
+        return 0.0 <= age <= self._protocol.feedback_timeout_sec
+
+    def _on_set_armed(self, request):
+        now = rospy.Time.now()
+        with self._lock:
+            if not request.data:
+                self._armed = False
+                self._failsafe_active = self._transmission_started
+                self._last_error = "disarmed by service request"
+                response = SetBoolResponse(True, self._last_error)
+            elif not self._command_is_fresh(now):
+                response = SetBoolResponse(
+                    False,
+                    "arm rejected: publish a fresh enabled neutral command first",
+                )
+            elif not self._protocol.command_is_safe_to_arm(
+                self._latest_command
+            ):
+                response = SetBoolResponse(
+                    False,
+                    "arm rejected: command must be enabled, neutral, and zero throttle",
+                )
+            elif (
+                self._protocol.require_feedback_before_arm
+                and not self._feedback_is_fresh(now)
+            ):
+                response = SetBoolResponse(
+                    False, "arm rejected: drive feedback is missing or stale"
+                )
+            else:
+                self._armed = True
+                self._transmission_started = True
+                self._failsafe_active = False
+                self._last_error = ""
+                mode = "dry-run" if self._dry_run else "live CAN"
+                response = SetBoolResponse(True, "armed ({})".format(mode))
+        self._publish_status(command_fresh=self._command_is_fresh(now))
+        return response
+
+    def _on_timer(self, _event):
+        now = rospy.Time.now()
+        with self._lock:
+            command_fresh = self._command_is_fresh(now)
+            feedback_fresh = self._feedback_is_fresh(now)
+            if self._armed and not command_fresh:
+                self._armed = False
+                self._failsafe_active = True
+                self._last_error = "command timeout; fail-safe latched"
+                rospy.logerr_throttle(1.0, "%s", self._last_error)
+            if (
+                self._armed
+                and self._protocol.require_feedback_before_arm
+                and not feedback_fresh
+            ):
+                self._armed = False
+                self._failsafe_active = True
+                self._last_error = "feedback timeout; fail-safe latched"
+                rospy.logerr_throttle(1.0, "%s", self._last_error)
+
+            should_send = self._transmission_started
+            command = (
+                self._latest_command
+                if self._armed and command_fresh
+                else self._protocol.failsafe_with_enable()
+            )
+            alive_counter = self._alive_counter
+
+        if should_send:
+            try:
+                frames = self._protocol.encode(command, alive_counter)
+                self._send_frames(frames)
+                with self._lock:
+                    self._alive_counter = self._protocol.next_alive_counter(
+                        self._alive_counter
+                    )
+            except (can.CanError, DriveProtocolError, OSError) as error:
+                with self._lock:
+                    self._armed = False
+                    self._failsafe_active = True
+                    self._last_error = "CAN transmit failed: {}".format(error)
+                rospy.logerr_throttle(1.0, "%s", self._last_error)
+
+        self._publish_status(command_fresh=command_fresh)
+
+    def _send_frames(self, frames):
+        if self._dry_run:
+            rospy.loginfo_throttle(
+                1.0,
+                "DRY-RUN TX %s",
+                " | ".join(
+                    "{:03X}#{}".format(
+                        frame.arbitration_id, frame.data.hex().upper()
+                    )
+                    for frame in frames
+                ),
+            )
+            return
+        for frame in frames:
+            message = can.Message(
+                arbitration_id=frame.arbitration_id,
+                is_extended_id=frame.is_extended,
+                data=frame.data,
+            )
+            self._bus.send(message, timeout=self._protocol.send_timeout_sec)
+
+    def _publish_status(self, command_fresh: bool):
+        with self._lock:
+            message = DriveControlStatus()
+            message.header.stamp = rospy.Time.now()
+            message.header.frame_id = self._protocol.logical_channel
+            message.dry_run = self._dry_run
+            message.armed = self._armed
+            message.command_fresh = bool(command_fresh)
+            message.failsafe_active = self._failsafe_active
+            message.alive_counter = self._alive_counter
+            message.last_error = self._last_error
+        self._status_publisher.publish(message)
+
+    def shutdown(self):
+        with self._lock:
+            timer = getattr(self, "_timer", None)
+            if timer is not None:
+                timer.shutdown()
+                self._timer = None
+            should_send = self._transmission_started
+            self._transmission_started = False
+            self._armed = False
+            self._failsafe_active = should_send
+
+        if should_send:
+            for _ in range(self._protocol.shutdown_frame_repetitions):
+                try:
+                    frames = self._protocol.encode(
+                        self._protocol.failsafe_with_enable(),
+                        self._alive_counter,
+                    )
+                    self._send_frames(frames)
+                    self._alive_counter = self._protocol.next_alive_counter(
+                        self._alive_counter
+                    )
+                except (can.CanError, DriveProtocolError, OSError):
+                    break
+                time.sleep(self._protocol.send_period_sec)
+        if self._bus is not None:
+            self._bus.shutdown()
+            self._bus = None
+
+
+if __name__ == "__main__":
+    rospy.init_node("vehicle_drive_control_node")
+    try:
+        VehicleDriveControlNode()
+        rospy.spin()
+    except (
+        can.CanError,
+        DriveProtocolError,
+        OSError,
+        ValueError,
+        rospkg.ResourceNotFound,
+    ) as error:
+        rospy.logfatal("Cannot start drive control: %s", error)
+        raise SystemExit(1)

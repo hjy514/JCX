@@ -1,0 +1,14 @@
+<launch>
+  <!-- 不调用旧 run_lio_sam_ouster.launch，避免其 base_link->os_sensor 临时零外参。
+       原算法 TF 仅留在内部话题，公共 TF 由 vehicle_tf 和位姿桥统一管理。 -->
+  <group>
+    <remap from="/tf" to="/mapping/internal_tf"/>
+    <remap from="/tf_static" to="/mapping/internal_tf_static"/>
+    <node pkg="liorf" type="liorf_imuPreintegration" name="liorf_imuPreintegration"
+          output="screen" required="true"/>
+    <node pkg="liorf" type="liorf_imageProjection" name="liorf_imageProjection"
+          output="screen" required="true"/>
+    <node pkg="liorf" type="liorf_mapOptmization" name="liorf_mapOptmization"
+          output="screen" required="true"/>
+  </group>
+</launch>

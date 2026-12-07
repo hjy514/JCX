@@ -1,0 +1,1115 @@
+3 立方电动铲运机行走控制完整操作手册
+========================================
+
+本手册把虚拟测试、连车只接收和实车发送写成三套完全独立的流程。
+连车流程中同时包含节点启动、SocketCAN 状态、CAN3 车速/方向原始帧、ROS 解析状态和 CAN4 行走控制反馈的完整检查。
+执行任意一套流程时，只按该流程从头到尾操作，不需要到其他章节查找命令。
+
+一、系统的固定定义
+
+1. 车辆 CAN3 是 VCU 数据总线，连接电脑 SocketCAN 接口 can_vcu_3。
+2. 车辆 CAN4 是无人驾驶总线，连接电脑 SocketCAN 接口 can_back_4。
+3. 电脑在 can_back_4 上发送 0x1E5、0x1E6、0x1E7。
+4. 电脑在 can_back_4 上接收并解析 0x18148011、0x18158011、0x18168011。
+5. 电脑还解析 CAN3 0x180180D2 中 bit0 的停车制动阀实际状态、Start、喇叭/驻车按键和钥匙挡位，以及 CAN4 0x111 整车倾角和 0x18163011 编码器角度。
+6. 控制内容包含行走、发动机启停、手动/自动切换、F3 上电、挡位加减、灯光和喇叭。
+7. 不控制大臂和铲斗；0x1E6 中大臂和铲斗固定为中位 2500。
+8. 行走 CAN 报文周期是 20 ms，即约 50 Hz。
+9. rqt 向 /vehicle/drive_command 发布人可读指令，频率设为 20 Hz。
+10. dry_run=true 时只生成报文，控制节点不打开 CAN 发送口。
+11. dry_run=false 时才会打开 can_back_4 并实际发送。
+12. 实际发送成功时，launch 终端不打印 DRY-RUN TX，必须使用 candump 查看。
+13. set_armed 是电脑程序内部的软件允许开关，不是发给车辆的额外报文。
+
+挡位参数：
+
+gear: 0    空挡
+gear: 1    前进
+gear: 2    后退
+
+百分比参数：
+
+steering_percent: -100.0 到 100.0，0.0 对应转向中位 2500
+throttle_percent: 0.0 到 100.0
+brake_percent: 0.0 到 100.0
+
+新版 Excel“无人驾驶远程内容（控制指令）”中的 Remote_state1 开关参数：
+
+engine_start_switch: 发动机启动开关，0=松开，1=按下，对应 0x1E5 bit 0
+engine_stop_switch: 发动机停止开关，0=松开，1=按下，对应 0x1E5 bit 1
+manual_auto_switch: 手动档/自动档切换开关，对应 0x1E5 bit 4
+
+front_light_switch: 前灯开关，0=松开，1=按下，对应 0x1E5 bit 8
+rear_light_switch: 后灯开关，0=松开，1=按下，对应 0x1E5 bit 9
+high_low_beam_switch: 远近光/铲运机角灯开关，0=松开，1=按下，对应 0x1E5 bit 10
+power_on_f3_switch: F3（上电 ON）开关，对应 0x1E5 bit 16
+gear_up_request: 挡位加请求，对应 0x1E5 bit 19
+gear_down_request: 挡位减请求，对应 0x1E5 bit 20
+left_turn_light_request: 左转向灯请求，对应 0x1E5 bit 21
+right_turn_light_request: 右转向灯请求，对应 0x1E5 bit 22
+reverse_light_request: 倒车灯请求，对应 0x1E5 bit 23
+horn_request: 喇叭请求，对应 0x1E5 bit 24
+
+这些 bool 字段是开关按下/松开请求，不是最终设备状态；对应实际状态应查看 0x18148011 反馈。发动机启停、F3、手动/自动切换和挡位加减只允许在车辆厂家批准的测试步骤中使用。
+
+二、流程 A：纯虚拟测试，不连车也不打开 CAN 口
+
+本流程用于检查 ROS 话题、软件解锁、百分比换算和生成的 CAN 字节。
+整个流程不打开 can_vcu_3 和 can_back_4，因此不可能给车辆发指令。
+
+步骤 A1：构建并启动纯 dry-run 控制节点
+
+打开终端 1，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+catkin_make --pkg vehicle_can
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+roslaunch vehicle_can drive_control.launch channel:=can_back_4 enable_receiver:=false dry_run:=true
+
+正常启动后应看到：
+
+Drive control ready on can_back_4; dry_run=True. Commands are NOT armed.
+
+这条 WARN 是正常的启动提示，表示节点已启动但尚未软件解锁。
+
+步骤 A2：启动 rqt_publisher
+
+保持终端 1 运行。打开终端 2，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rqt --standalone rqt_publisher
+
+在 rqt_publisher 顶部填写：
+
+Topic: /vehicle/drive_command
+Type: vehicle_can/DriveCommand
+Freq: 20 Hz
+
+点击绿色加号添加发布项，展开消息字段。
+
+步骤 A3：设置首条安全指令
+
+在 rqt_publisher 中逐项填写，每修改一项后按 Enter：
+
+enable: true
+gear: 0
+steering_percent: 0.0
+throttle_percent: 0.0
+brake_percent: 20.0
+engine_start_switch: false
+engine_stop_switch: false
+manual_auto_switch: false
+power_on_f3_switch: false
+parking_brake_request: false
+emergency_stop: false
+gear_up_request: false
+gear_down_request: false
+front_light_switch: false
+rear_light_switch: false
+high_low_beam_switch: false
+left_turn_light_request: false
+right_turn_light_request: false
+reverse_light_request: false
+horn_request: false
+
+勾选 /vehicle/drive_command 这一整行最左边的发布复选框。
+勾选后 rqt 才会以 20 Hz 连续发布。
+
+步骤 A4：确认 rqt 真正在连续发布
+
+保持终端 1 和 rqt 运行。打开终端 3，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/drive_command/selected
+
+应看到约 20 Hz。按 Ctrl+C 结束频率查看。
+
+在同一个终端 3 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_command
+
+必须确认 enable=true、gear=0、throttle_percent=0.0。header.frame_id 为空是正常的。
+
+步骤 A5：执行一次 dry-run 软件解锁
+
+保持终端 1 和 rqt 运行。在终端 3 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+正常返回：
+
+success: True
+message: "armed (dry-run)"
+
+步骤 A6：查看 dry-run 生成报文
+
+解锁后，终端 1 应每秒显示一条 DRY-RUN TX 日志。
+日志每秒只打印一次，但内部生成周期仍然是 20 ms，即约 50 Hz。
+
+安全指令的报文应接近：
+
+1E5#08000000XX000000
+1E6#C409C409C4090000
+1E7#0000C80000000000
+
+XX 是生命信号，每 20 ms 加 1，从 FF 回到 00。
+
+步骤 A7：测试 Remote_state1 开关到 0x1E5 字节的转换
+
+在 rqt_publisher 中保持 enable=true、gear=0、steering_percent=0.0、throttle_percent=0.0。
+每次只把一个开关字段改为 true，其余 Remote_state1 开关字段均为 false。
+
+对应的 dry-run 0x1E5 应接近：
+
+front_light_switch=true: 1E5#08010000XX000000
+rear_light_switch=true: 1E5#08020000XX000000
+high_low_beam_switch=true: 1E5#08040000XX000000
+left_turn_light_request=true: 1E5#08002000XX000000
+right_turn_light_request=true: 1E5#08004000XX000000
+reverse_light_request=true: 1E5#08008000XX000000
+horn_request=true: 1E5#08000001XX000000
+engine_start_switch=true: 1E5#09000000XX000000
+engine_stop_switch=true: 1E5#0A000000XX000000
+manual_auto_switch=true: 1E5#18000000XX000000
+power_on_f3_switch=true: 1E5#08000100XX000000
+gear_up_request=true: 1E5#08000800XX000000
+gear_down_request=true: 1E5#08001000XX000000
+
+XX 仍是每 20 ms 变化的生命信号。
+每个字段检查完成后立即改回 false。
+
+步骤 A8：测试行走指令到 CAN 字节的转换
+
+在 rqt_publisher 中逐项改为：
+
+enable: true
+gear: 1
+steering_percent: 30.0
+throttle_percent: 50.0
+brake_percent: 0.0
+engine_start_switch: false
+engine_stop_switch: false
+manual_auto_switch: false
+power_on_f3_switch: false
+parking_brake_request: false
+emergency_stop: false
+gear_up_request: false
+gear_down_request: false
+front_light_switch: false
+rear_light_switch: false
+high_low_beam_switch: false
+left_turn_light_request: false
+right_turn_light_request: false
+reverse_light_request: false
+horn_request: false
+
+每修改一项后按 Enter，并确保发布复选框仍被勾选。
+终端 1 中应看到接近：
+
+1E5#00000002XX000000
+1E6#B20CC409C4090000
+1E7#F401000000000000
+
+步骤 A9：查看控制节点状态和 50 Hz 定时器
+
+在终端 3 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/status
+
+正常应为：
+
+dry_run: True
+armed: True
+command_fresh: True
+failsafe_active: False
+
+在终端 3 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/drive_control/status
+
+应看到约 50 Hz。按 Ctrl+C 结束频率查看。
+
+步骤 A10：理解 enable=false 的行为
+
+在 rqt_publisher 中将 enable 改为 false 并按 Enter。
+已经解锁过的节点不会立即停止生成 CAN 报文，而是持续生成失效保护报文：
+
+1E5#08000000XX000000
+1E6#C409C409C4090000
+1E7#0000E80300000000
+
+其含义是空挡、转向中位、零油门、100% 刹车。
+enable=false 表示不再执行用户行驶指令，不表示立即沉默 CAN 通信。
+
+步骤 A11：正常结束纯虚拟测试
+
+首先在 rqt_publisher 中取消勾选发布复选框，然后关闭 rqt。
+回到终端 1，按 Ctrl+C 关闭 launch。
+
+三、流程 B：连接实车，只接收 CAN 并进行 dry-run，不给车发控制报文
+
+本流程会打开 can_vcu_3 和 can_back_4 进行接收，但行走控制保持 dry_run=true。
+它用于在实车上先检查总线、报文 ID、接收频率和行走控制反馈。
+
+步骤 B1：完成实车物理连接
+
+1. 车辆 CAN3 连接扩展坞中被命名为 can_vcu_3 的端口。
+2. 车辆 CAN4 连接扩展坞中被命名为 can_back_4 的端口。
+3. 确认 CAN_H、CAN_L 和参考地线的接线符合车辆和 CAN 适配器说明。
+4. 不允许在未确认车辆总线终端电阻的情况下额外重复增加终端电阻。
+
+步骤 B2：确认 Linux 真正识别两个接口
+
+打开终端 1，完整执行：
+
+ip link show can_vcu_3
+ip link show can_back_4
+
+如果出现 Device "can_vcu_3" does not exist 或 Device "can_back_4" does not exist，立即停止本流程。
+这表示扩展坞未接入、USB-CAN 未识别或持久化命名没有生效。
+
+步骤 B3：将两个接口配置为 250 kbit/s
+
+确保没有其他 launch 正在使用这两个接口，然后在终端 1 完整执行：
+
+sudo ip link set dev can_vcu_3 down
+sudo ip link set dev can_vcu_3 type can bitrate 250000 restart-ms 100
+sudo ip link set dev can_vcu_3 up
+sudo ip link set dev can_back_4 down
+sudo ip link set dev can_back_4 type can bitrate 250000 restart-ms 100
+sudo ip link set dev can_back_4 up
+
+步骤 B4：检查 SocketCAN 状态和错误计数
+
+在终端 1 完整执行：
+
+ip -details -statistics link show can_vcu_3
+ip -details -statistics link show can_back_4
+
+必须确认：
+
+bitrate 250000
+state ERROR-ACTIVE
+
+如果是 ERROR-WARNING、ERROR-PASSIVE、BUS-OFF 或 STOPPED，不得进入实车发送。
+先检查波特率、CAN_H/CAN_L 是否接反、参考地、终端电阻和车辆总线是否上电。
+
+步骤 B5：启动连车 dry-run 完整节点
+
+保持车辆静止。在终端 1 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+catkin_make --pkg vehicle_can
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+roslaunch vehicle_can can3_can4.launch vcu_channel:=can_vcu_3 autonomous_channel:=can_back_4 dry_run:=true
+
+该命令会从两个物理 CAN 接口接收数据，但行走控制节点不会写入 can_back_4。
+
+步骤 B6：检查 CAN3 和 CAN4 是否真正收到报文
+
+保持终端 1 运行。打开终端 2，完整执行：
+
+candump can_vcu_3
+
+应能看到车辆 CAN3 的原始帧。按 Ctrl+C 停止查看。
+
+在终端 2 完整执行：
+
+candump can_back_4
+
+应能看到车辆 CAN4 的原始帧。按 Ctrl+C 停止查看。
+
+步骤 B7：检查 ROS raw 话题频率
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /can/can_vcu_3/raw
+
+能继续显示频率说明 can_vcu_3 接收节点工作。按 Ctrl+C 停止查看。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /can/can_back_4/raw
+
+能继续显示频率说明 can_back_4 接收节点工作。按 Ctrl+C 停止查看。
+
+步骤 B8：只查看 CAN4 上的三条行走控制反馈原始帧
+
+在终端 2 完整执行：
+
+candump can_back_4,18148011:1FFFFFFF,18158011:1FFFFFFF,18168011:1FFFFFFF
+
+正常应能看到三个扩展帧 ID，每条协议周期为 100 ms。
+如果一条都没有，不能说明解析节点有问题；先说明 CAN4 原始总线上没看到这三个 ID。
+
+步骤 B9：查看解析后的 CAN4 行走控制反馈
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/feedback
+
+三个有效标志对应：
+
+switch_feedback_valid: 0x18148011 是否在有效时间内
+steering_feedback_valid: 0x18158011 是否在有效时间内
+pedal_feedback_valid: 0x18168011 是否在有效时间内
+all_valid: 三组是否全部有效
+
+0x18148011 还会完整解析发动机启停、手动/自动切换、前后灯、远近光/角灯、F3 上电、急停、驻车、挡位加减、左右转向灯、倒车灯、喇叭和前进/后退/空挡反馈。
+
+步骤 B10：检查 CAN3 上的车速和行驶方向原始帧
+
+在终端 2 完整执行：
+
+candump can_vcu_3,180180D2:1FFFFFFF,180E80D2:1FFFFFFF
+
+必须检查两个扩展帧 ID：
+
+0x180180D2：VCU 行驶方向、Start、喇叭按键、钥匙挡位等状态，协议周期约 100 ms，即约 10 Hz。
+0x180E80D2：VCU 车速，协议周期约 50 ms，即约 20 Hz。
+
+车辆静止时车速数值可以为 0，但 0x180E80D2 报文仍应持续到达。
+如果缺少其中一个 ID，先检查车辆 CAN3 是否发送该帧、线路和波特率；此时不能先判定为 ROS 解析错误。
+确认后按 Ctrl+C 停止 candump。
+
+步骤 B11：检查 CAN3 车速和方向的 ROS 解析话题
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/speed
+
+正常应持续显示约 20 Hz。按 Ctrl+C 停止查看。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/travel_direction
+
+正常应持续显示约 10 Hz。按 Ctrl+C 停止查看。
+
+如果 candump 有对应原始帧，但对应 ROS 话题一直没有数据，再检查 vehicle_parser_node、逻辑通道 can3 和 vehicle.yaml 的 ID 配置。
+
+步骤 B12：查看 CAN3 解析后的车辆汇总状态
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/state
+
+车速和方向的正常结果应为：
+
+speed_valid: True
+direction_valid: True
+signed_speed_valid: True
+
+同时查看 speed_kph 和 travel_direction。travel_direction 正常值为 N、F 或 R；如果是 INVALID，direction_valid 会为 False。
+其他还要检查 current_gear_valid、brake_valid 和 motor_valid。
+同时检查 key_position_valid、tilt_valid、steering_encoder_angle_valid，以及 key_position、vehicle_tilt_x_deg、vehicle_tilt_y_deg、steering_encoder_angle_deg。
+
+在终端 2 检查 CAN4 两条本地传感器原始帧：
+
+candump can_back_4,111:7FF,18163011:1FFFFFFF
+
+0x111 是 100 ms 周期的标准帧，包含整车 X/Y 倾角；0x18163011 是 100 ms 周期的扩展帧，包含低 12 位转角编码器数据。如果 UI 中相应频率为 0 或 --，先检查 CAN4 上是否存在这两个 ID。
+
+判断顺序：
+
+1. 原始 ID 没有：排查车辆侧发送条件、CAN3 接线、波特率和网关路由。
+2. 原始 ID 存在，但 /vehicle/speed 或 /vehicle/travel_direction 没有：排查接收节点、逻辑通道和解析配置。
+3. 话题都有，但 direction_valid=False 且 travel_direction=INVALID：解析节点已解析到原始值 3，需检查 VCU 当前状态。
+4. 启动后只出现一次 Signed vehicle speed unavailable 警告，随后三个 valid 都为 True：通常是车速帧比方向帧先到的启动顺序，可继续观察。
+5. 警告持续重复或任一 valid 一直为 False：状态链路不完整，不得进入实车行走。
+
+步骤 B13：在连车状态下进行 dry-run 报文测试
+
+保持终端 1 运行。打开终端 3，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rqt --standalone rqt_publisher
+
+在 rqt_publisher 顶部填写：
+
+Topic: /vehicle/drive_command
+Type: vehicle_can/DriveCommand
+Freq: 20 Hz
+
+点击绿色加号，展开消息字段，逐项填写并按 Enter：
+
+enable: true
+gear: 0
+steering_percent: 0.0
+throttle_percent: 0.0
+brake_percent: 20.0
+engine_start_switch: false
+engine_stop_switch: false
+manual_auto_switch: false
+power_on_f3_switch: false
+parking_brake_request: false
+emergency_stop: false
+gear_up_request: false
+gear_down_request: false
+front_light_switch: false
+rear_light_switch: false
+high_low_beam_switch: false
+left_turn_light_request: false
+right_turn_light_request: false
+reverse_light_request: false
+horn_request: false
+
+勾选整行发布复选框。
+
+打开终端 4，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+应返回 message: "armed (dry-run)"。此时只在终端 1 打印 DRY-RUN TX，不会写入 can_back_4。
+
+步骤 B14：正常结束连车 dry-run
+
+先在 rqt_publisher 中将指令改回 enable=true、gear=0、throttle_percent=0.0，然后取消勾选并关闭 rqt。
+回到终端 1，按 Ctrl+C 关闭 launch。
+
+四、流程 C：连接实车并真正发送行走控制报文
+
+这是真实会使车辆动作的流程。未完成架空车轮测试、制动标定、人工控制优先级测试和独立急停测试前，不得进入地面行走。
+
+步骤 C1：安排现场人员和试验区域
+
+1. 驾驶室内必须有熟悉原车操作的司机，全程系好安全带。
+2. 电脑操作员只负责 ROS 和 CAN 操作，不同时承担地面观察。
+3. 单独安排一名安全员，掌握与电脑/ROS/CAN 无关的独立急停方式。
+4. 三人统一“停止”口令，任何一人发出停止口令，所有人立即执行停止程序。
+5. 试验区必须封闭、平坦、无坡道、无负载、无人员和障碍物进入可能行驶路径。
+6. 首次测试必须先架空驱动车轮，确认转向机构也有安全活动空间。
+
+步骤 C2：在不发 CAN 控制报文的状态下验证原车安全功能
+
+1. 验证原车行车制动能使车辆停止并保持。
+2. 验证原车备用/紧急制动的具体位置和操作方法。
+3. 验证驻车制动用于车辆已停稳后的驻车，不把未经厂家确认的驻车制动当作高速紧急刹车。
+4. 验证独立急停能去除驱动扭矩，且不会导致司机立即丧失必要的制动和转向能力。
+5. 验证司机的原车刹车和空挡操作是否能覆盖或中止电脑行走请求。
+6. 上述任何一项未验证，不得进入地面行走试验。
+
+步骤 C3：完成物理 CAN 连接
+
+1. 车辆 CAN3 连接扩展坞中被命名为 can_vcu_3 的端口。
+2. 车辆 CAN4 连接扩展坞中被命名为 can_back_4 的端口。
+3. 确认 CAN_H、CAN_L 和参考地正确，确认车辆 CAN 网络已正常上电。
+
+步骤 C4：确认并配置两个 SocketCAN 接口
+
+打开终端 1，完整执行：
+
+ip link show can_vcu_3
+ip link show can_back_4
+
+两个接口都必须存在。如果任意一个出现 Device does not exist，立即停止。
+
+确保没有其他 launch 正在使用接口，然后在终端 1 完整执行：
+
+sudo ip link set dev can_vcu_3 down
+sudo ip link set dev can_vcu_3 type can bitrate 250000 restart-ms 100
+sudo ip link set dev can_vcu_3 up
+sudo ip link set dev can_back_4 down
+sudo ip link set dev can_back_4 type can bitrate 250000 restart-ms 100
+sudo ip link set dev can_back_4 up
+
+步骤 C5：确认两个 CAN 接口不在错误状态
+
+在终端 1 完整执行：
+
+ip -details -statistics link show can_vcu_3
+ip -details -statistics link show can_back_4
+
+必须看到 bitrate 250000 和 state ERROR-ACTIVE。
+如果看到 ERROR-WARNING、ERROR-PASSIVE、BUS-OFF 或 STOPPED，不得启动实车发送。
+
+步骤 C6：先用 dry-run 完整启动并检查 CAN3、CAN4 状态
+
+在终端 1 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+catkin_make --pkg vehicle_can
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+roslaunch vehicle_can can3_can4.launch vcu_channel:=can_vcu_3 autonomous_channel:=can_back_4 dry_run:=true
+
+该 launch 同时启动 CAN3 接收、CAN4 接收、通用车辆状态解析、CAN4 行走控制反馈解析和 dry-run 发送节点。
+当前 dry_run=true，因此只生成并打印控制报文，不写入 can_back_4。
+
+保持终端 1 运行。打开终端 2，完整执行：
+
+candump can_vcu_3,180180D2:1FFFFFFF,180E80D2:1FFFFFFF
+
+必须同时看到 0x180180D2 方向帧和 0x180E80D2 车速帧持续到达。
+车辆静止时车速可以为 0，但车速帧不应停止。按 Ctrl+C 停止 candump。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/speed
+
+必须能持续显示车速话题频率，协议期望值约 20 Hz。按 Ctrl+C 停止查看。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/travel_direction
+
+必须能持续显示方向话题频率，协议期望值约 10 Hz。按 Ctrl+C 停止查看。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/state
+
+进入下一步前必须确认：
+
+speed_valid: True
+direction_valid: True
+signed_speed_valid: True
+
+同时记录 speed_kph、travel_direction 和 current_gear。
+还应查看 key_position_valid、parking_brake_valve_valid、tilt_valid、steering_encoder_angle_valid，并记录 key_position、parking_brake_valve_active、vehicle_tilt_x_deg、vehicle_tilt_y_deg 和 steering_encoder_angle_deg。parking_brake_valve_active 是实际阀状态，不是驻车按键和 parking_brake_request。倾角或编码器无效时，先用 candump 确认 CAN4 是否存在 0x111 和 0x18163011，再判断解析问题。
+如果三个 valid 有任何一个为 False，必须按以下顺序原地排查，不得切换到实车发送：
+
+1. candump 缺少 0x180180D2 或 0x180E80D2：检查车辆侧发送条件、CAN3 接线、250 kbit/s 波特率和总线错误计数。
+2. candump 两个 ID 都有，但 /vehicle/speed 或 /vehicle/travel_direction 没有频率：检查 /can/can_vcu_3/raw、vehicle_parser_node 和 vehicle.yaml 中逻辑通道 can3 的配置。
+3. 两个单项话题都有，但 travel_direction=INVALID：解析节点已解析到 VCU 原始方向值 3，检查 VCU 当前状态和发送数值。
+4. launch 启动时只出现一次 Signed vehicle speed unavailable，之后三个 valid 都为 True：通常是两帧首次到达的先后顺序，可继续观察。
+5. 警告持续重复或 valid 一直为 False：状态链路不完整，停止实车发送流程。
+
+保持终端 1 运行。打开终端 2，完整执行：
+
+candump can_back_4,18148011:1FFFFFFF,18158011:1FFFFFFF,18168011:1FFFFFFF
+
+必须确认 CAN4 上能看到 0x18148011、0x18158011、0x18168011 三条行走控制反馈帧。按 Ctrl+C 停止 candump。
+
+在终端 2 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/feedback
+
+进入下一步前必须确认 switch_feedback_valid=true、steering_feedback_valid=true、pedal_feedback_valid=true、all_valid=true。
+
+回到终端 1，按 Ctrl+C 关闭 dry-run launch。
+
+步骤 C7：启动真正实车发送模式
+
+在终端 1 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+roslaunch vehicle_can can3_can4.launch vcu_channel:=can_vcu_3 autonomous_channel:=can_back_4 dry_run:=false
+
+正常启动后会看到 Commands are NOT armed。这是正常安全状态。
+此时尚未解锁，不会发送行走控制帧。
+
+步骤 C8：启动 candump 实时监视电脑的三条发送帧
+
+保持终端 1 运行。打开终端 2，完整执行：
+
+candump can_back_4,1E5:7FF,1E6:7FF,1E7:7FF
+
+未解锁时看不到这三帧是正常的。保持终端 2 运行，等待后续解锁。
+
+步骤 C9：启动 rqt_publisher 并连续发布安全指令
+
+保持终端 1 和终端 2 运行。打开终端 3，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rqt --standalone rqt_publisher
+
+在 rqt_publisher 顶部填写：
+
+Topic: /vehicle/drive_command
+Type: vehicle_can/DriveCommand
+Freq: 20 Hz
+
+点击绿色加号，展开消息字段，逐项填写并按 Enter：
+
+enable: true
+gear: 0
+steering_percent: 0.0
+throttle_percent: 0.0
+brake_percent: 20.0
+engine_start_switch: false
+engine_stop_switch: false
+manual_auto_switch: false
+power_on_f3_switch: false
+parking_brake_request: false
+emergency_stop: false
+gear_up_request: false
+gear_down_request: false
+front_light_switch: false
+rear_light_switch: false
+high_low_beam_switch: false
+left_turn_light_request: false
+right_turn_light_request: false
+reverse_light_request: false
+horn_request: false
+
+勾选 /vehicle/drive_command 整行最左边的发布复选框。
+
+步骤 C10：确认安全指令没有填错并且确实是 20 Hz
+
+保持前三个终端和 rqt 运行。打开终端 4，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_command
+
+必须确认 enable=true、gear=0、steering_percent=0.0、throttle_percent=0.0。
+首次解锁前必须确认发动机启停、手动/自动、F3、挡位加减和七个灯光/喇叭字段全部为 false，解锁后再按步骤 C14、C15 每次只测一项。
+
+在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/drive_command
+
+必须看到约 20 Hz。按 Ctrl+C 结束频率查看。
+
+步骤 C11：再次确认 CAN3 车辆状态和 CAN4 行走反馈有效
+
+在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/state
+
+必须确认 speed_valid=True、direction_valid=True、signed_speed_valid=True，并核对 speed_kph、travel_direction 和 current_gear 符合车辆当前实际状态。
+车辆静止时 speed_kph=0 是正常的，但 speed_valid 仍必须为 True。
+
+在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/feedback
+
+必须确认 switch_feedback_valid=true、steering_feedback_valid=true、pedal_feedback_valid=true、all_valid=true。
+当前配置 require_feedback_before_arm=false，所以节点不会自动阻止无反馈解锁。
+现场操作人员必须手动完成本步检查。
+
+步骤 C12：执行一次实车软件解锁
+
+只有安全员、司机和电脑操作员同时确认可以开始时，才在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+正常返回：
+
+success: True
+message: "armed (live CAN)"
+
+解锁后，终端 2 的 candump 应立即看到 0x1E5、0x1E6、0x1E7，每条约 50 Hz。
+终端 1 不会显示 DRY-RUN TX，因为当前是真实 CAN 发送。
+
+步骤 C13：查看实车发送状态
+
+在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/status
+
+必须看到：
+
+dry_run: False
+armed: True
+command_fresh: True
+failsafe_active: False
+last_error: ''
+
+步骤 C14：首次实车发送只测试灯光，不测试行走
+
+这是实车发送的第一项物理动作验证。本步未全部通过前，不得改变挡位、转向或油门。
+
+1. 确认车辆静止、驱动轮已架空或已采用可靠防溜措施，司机保持原车制动。
+2. 在 rqt 中再次确认 enable=true、gear=0、steering_percent=0.0、throttle_percent=0.0。
+3. 确认 parking_brake_request=false、emergency_stop=false；发动机启停、手动/自动、F3、挡位加减和七个灯光/喇叭字段开始时全部为 false。
+4. 保持终端 2 的 candump 运行，观察 0x1E5 数据；生命信号 XX 会继续变化。
+5. 把 front_light_switch 改为 true 并按 Enter，保持约 0.2～0.5 秒，然后立即改回 false 并按 Enter。
+6. 前灯按下期间，0x1E5 应接近 1E5#08010000XX000000。由司机或地面观察员确认前灯是否响应。
+7. 把 rear_light_switch 改为 true，保持约 0.2～0.5 秒后改回 false。按下期间 0x1E5 应接近 1E5#08020000XX000000，现场确认后灯响应。
+8. 把 high_low_beam_switch 改为 true，保持约 0.2～0.5 秒后改回 false。按下期间 0x1E5 应接近 1E5#08040000XX000000，现场确认远近光/角灯响应。
+9. Excel 定义前灯、后灯和远近光字段为“开关按下/松开”。如果车辆按一次切换灯光状态，需再执行一次 true → false 脉冲才能切回；不得把 true 长时间保持。
+10. 前三项通过后，才可单独测试左转向灯和右转向灯。左转向灯对应 1E5#08002000XX000000，右转向灯对应 1E5#08004000XX000000；不要在首次测试中同时设为 true。
+11. 倒车灯在 Excel 中标注“根据挡位联动”，首次灯光测试保持 reverse_light_request=false，不为测灯而挂后退挡。
+12. horn_request 也只允许短时 true 后立即回到 false，且必须先通知现场人员。
+13. 灯光测试完成后，确认 front_light_switch、rear_light_switch、high_low_beam_switch、left_turn_light_request、right_turn_light_request、reverse_light_request、horn_request 全部为 false。
+14. 如果 candump 中字节正确但灯光没有响应，停在本步排查 VCU 接收条件和车辆侧灯光控制逻辑，不得通过随意修改 CAN ID 或其他位继续试验。
+
+灯光测试时控制节点仍按协议同时发送 0x1E5、0x1E6、0x1E7；不是只发一条 0x1E5。
+因此本步必须始终保持空挡、转向中位和零油门。
+
+步骤 C15：按厂家批准顺序测试上电、模式、发动机和挡位加减开关
+
+这些字段可能改变整车能源和控制模式，风险高于灯光。没有车辆厂家提供的操作顺序和现场批准时，本步全部保持 false，直接跳过，不得凭 CAN 字段名称猜测操作顺序。
+
+1. 车辆必须静止并可靠防溜，gear=0、steering_percent=0.0、throttle_percent=0.0，司机保持原车制动，独立急停可用。
+2. 每次只测试一个字段，按车辆厂家批准的按下时长和先后顺序执行 false → true → false；Excel 没有规定脉冲时长，实车不得照搬灯光测试的 0.2～0.5 秒。不得同时请求发动机启动和停止，也不得同时请求挡位加和挡位减。
+3. engine_start_switch 对应 0x1E5 bit 0；engine_stop_switch 对应 bit 1。发动机停止开关严禁在车辆运动中试验。
+4. manual_auto_switch 对应 bit 4；切换前必须确认厂家定义的目标模式和人工驾驶接管条件。
+5. power_on_f3_switch 对应 bit 16；必须先确认 F3 上电的车辆侧含义以及是否要求在发动机启动前动作。
+6. gear_up_request 对应 bit 19；gear_down_request 对应 bit 20。它们是独立的加减挡开关，不等同于 gear=0/1/2 的空挡/前进/后退请求。
+7. 每次脉冲都同时观察 candump 的 0x1E5 和 /vehicle/drive_control/feedback 的 0x18148011 解析结果，确认请求位和反馈位一致。
+8. 任一动作与厂家步骤不符、反馈不一致或车辆出现非预期状态，立即恢复全部开关为 false、软件解除锁定并停止试验。
+
+步骤 C16：架空状态下进行空挡、挡位和转向测试
+
+1. 保持 throttle_percent=0.0，先确认 gear=0 时为空挡请求。
+2. 保持 throttle_percent=0.0，将 gear 改为 1 并按 Enter，确认只产生前进挡请求。
+3. 保持 throttle_percent=0.0，将 gear 改为 2 并按 Enter，确认只产生后退挡请求。
+4. 将 gear 改回 0 并按 Enter。
+5. 保持 throttle_percent=0.0，从小幅转向开始验证，不得第一次直接输入±100%。
+6. 每次改值后观察 /vehicle/drive_control/feedback 中的原始值和百分比。
+
+步骤 C17：架空状态下进行最小油门和制动标定
+
+1. 将 gear 设为 0、steering_percent 设为 0.0、throttle_percent 设为 0.0。
+2. 确认制动百分比的方向正确，不得在未验证时直接进入地面行走。
+3. 将刹车设为现场批准的小值，观察反馈和实际制动力，逐步标定。
+4. 将 brake_percent 改回 0.0，将 gear 设为 1。
+5. 油门从现场批准的最小值开始，只能逐级增加，不得把虚拟测试的 50% 例子直接用于首次实车。
+6. 油门和刹车不得同时大于 0；代码遇到同时请求时会按刹车优先将油门清零。
+
+步骤 C18：只有架空验证完成后才进入封闭场地极低速行走
+
+1. 确认无人员和设备进入行驶路径。
+2. 司机系好安全带，双手和双脚已准备执行原车制动和方向操作。
+3. 安全员已准备好独立急停，不站在车辆可能经过的方向。
+4. 只使用架空测试已确认的最小油门、最小转向和已标定制动值。
+5. 每次只改变一个参数，确认反馈和车辆实际动作一致后才进行下一项。
+
+步骤 C19：正常停车和停止 ROS 发送
+
+1. 在 rqt_publisher 中先将 throttle_percent 改为 0.0 并按 Enter。
+2. 将 brake_percent 改为已经在架空/低速中验证过的停车值并按 Enter。
+3. 等车辆完全停稳，将 gear 改为 0 并按 Enter。
+4. 司机使用原车驻车制动保持车辆停稳。
+5. 在终端 4 完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: false"
+
+6. 注意：set_armed=false 会进入持续失效保护，当前配置是空挡、零油门、100% 刹车，并不是立即沉默 CAN。
+7. 车辆已完全停稳后，取消 rqt 的发布复选框并关闭 rqt。
+8. 回到终端 1，按 Ctrl+C 关闭 launch。关闭时会再发 3 组失效保护报文，随后关闭 CAN 发送口。
+9. 回到终端 2，按 Ctrl+C 关闭 candump。
+
+五、实车发生非预期动作或失控时的现场处置
+
+本章必须在试验前由司机、电脑操作员和安全员共同读完。
+
+司机的操作顺序：
+
+1. 立即大声报出“失控，停止”，保持系好安全带，不得在车辆运动中跳车。
+2. 松开原车油门，立即使用已经验证有效的原车行车制动并持续保持制动。
+3. 如果原车空挡操作已经验证能够中止驱动请求，立即切换空挡。
+4. 如果行车制动失效，按照原车操作手册使用已经验证的备用/紧急制动。
+5. 除非原车厂家明确规定驻车制动可以作为运动中紧急制动，否则不在高速运动中突然使用驻车制动。
+6. 如果转向仍可控，保持平稳方向，进入事先清空的停车通道，不做突然大幅转向。
+7. 车辆停稳后，持续行车制动、切空挡、使用驻车制动，然后按厂家程序断开驱动能量。
+8. 车辆未完成故障分析和重新验证前，不得再次解锁。
+
+电脑操作员的操作顺序：
+
+1. 立即将 throttle_percent 设为 0.0、gear 设为 0，将 brake_percent 设为已验证的紧急停车值。
+2. 如果 ROS 服务仍可用，在终端完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: false"
+
+3. 不把关闭 rqt、拔掉 CAN 线或关闭电脑当作第一紧急停车手段。因为电脑掉电/CAN 断线后 VCU 如何处理最后一条指令尚必须实车验证。
+
+安全员的操作顺序：
+
+1. 立即使用事先验证的独立急停方式去除驱动扭矩。
+2. 通知所有现场人员远离车辆行驶路径，不得接近运动中的车辆拔 CAN 线或断电。
+3. 车辆停稳并完成能量隔离后，组织保存 ROS 日志、candump 录包和 SocketCAN 错误计数。
+
+六、连接实车后出现警告、超时或不再打印 DRY-RUN TX 的诊断
+
+现象 1：不连车时会打印 DRY-RUN TX，连车且 dry_run=false 时不打印
+
+这是正常行为。
+
+dry_run=true：控制节点不打开 CAN 发送口，每秒打印一条 DRY-RUN TX。
+dry_run=false：控制节点真正写入 can_back_4，发送成功时不在 launch 终端打印每条报文。
+
+实车模式必须用以下完整命令观察实际发送：
+
+candump can_back_4,1E5:7FF,1E6:7FF,1E7:7FF
+
+现象 2：出现 Commands are NOT armed
+
+这是正常启动提示，不是 CAN 故障。
+它表示尚未接收到安全指令并执行 set_armed=true。
+
+现象 3：出现 command timeout; fail-safe latched
+
+原因：/vehicle/drive_command 超过 200 ms 没有收到新消息。
+
+完整排查命令：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/drive_command
+
+必须看到约 20 Hz。如果没有数据，检查 rqt 整行最左边复选框是否勾选。
+
+超时后的完整恢复步骤：
+
+1. 在 rqt 设置 enable=true、gear=0、throttle_percent=0.0，确保以 20 Hz 持续发布。
+2. 打开新终端，完整执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+现象 4：出现 feedback timeout; fail-safe latched
+
+该错误只会在 require_feedback_before_arm=true 时影响解锁/运行。
+它表示 350 ms 内没有收到 all_valid=true 的 CAN4 行走控制反馈。
+
+完整排查命令：
+
+candump can_back_4,18148011:1FFFFFFF,18158011:1FFFFFFF,18168011:1FFFFFFF
+
+如果 candump 中缺少某个 ID，先排查车辆 CAN4 和报文发送条件，不是 ROS 解析节点自己能生成缺失反馈。
+
+现象 5：出现 CAN transmit failed、No buffer space available、Network is down 或发送超时
+
+这类错误表示真实 SocketCAN 发送失败，常见原因包括接口未 UP、波特率不一致、CAN_H/CAN_L 错误、总线无 ACK、终端电阻问题或接口已 BUS-OFF。
+
+完整排查命令：
+
+ip -details -statistics link show can_back_4
+
+如果不是 state ERROR-ACTIVE，停止实车测试，不要只靠反复重启 launch 掩盖物理层故障。
+
+现象 6：出现 Signed vehicle speed unavailable: speed or travel direction is invalid/stale
+
+这是通用车辆状态解析节点的警告，表示速度或行驶方向报文未收到/已超时。
+它不等于 0x1E5、0x1E6、0x1E7 发送节点失败，但表示车辆状态链路不完整。
+如果该警告只在 launch 刚启动时出现一次，而后续 valid 均为 True，通常只是车速帧先于方向帧到达。
+如果警告持续重复，先检查原始帧：
+
+candump can_vcu_3,180180D2:1FFFFFFF,180E80D2:1FFFFFFF
+
+0x180180D2 是方向帧，期望约 10 Hz；0x180E80D2 是车速帧，期望约 20 Hz。
+如果原始帧缺失，先排查车辆 CAN3 和物理总线，不是解析节点能补出的数据。
+
+原始帧都存在后，完整检查 ROS 解析结果：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/speed
+
+正常约 20 Hz。按 Ctrl+C 后再执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/travel_direction
+
+正常约 10 Hz。按 Ctrl+C 后再执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/state
+
+正常应为 speed_valid=True、direction_valid=True、signed_speed_valid=True。
+如果 travel_direction=INVALID，表示收到的 VCU 方向原始值为 3，不是“没有解析”。
+
+现象 7：出现 Throttle and brake requested together; brake has priority
+
+这表示 rqt 中 throttle_percent 和 brake_percent 同时大于 0。
+节点会保留刹车并将实际发送油门清零。
+必须在 rqt 中把不需要的一项改为 0.0，按 Enter，然后执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_command
+
+七、需要发给开发人员的诊断信息
+
+无法根据“出现警告”准确判断哪个环节失败。必须保留警告原文，并完整执行以下命令。
+
+命令 1：查看 can_vcu_3 状态
+
+ip -details -statistics link show can_vcu_3
+
+命令 2：查看 can_back_4 状态
+
+ip -details -statistics link show can_back_4
+
+命令 3：查看行走指令是否持续发布
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic hz /vehicle/drive_command/selected
+
+命令 4：查看控制节点当前状态
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/status
+
+命令 5：查看 CAN4 行走控制反馈
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_control/feedback
+
+将 launch 终端中从第一条 WARN/ERROR 开始的完整原文，以及以上五组结果一起保存。
+
+八、当前代码必须明确知道的安全行为
+
+1. 节点启动时默认 armed=false，不会立即发送行走报文。
+2. 只有持续收到 enable=true、空挡、零油门指令时才允许 set_armed=true。
+3. 指令中断超过 200 ms 后，节点会锁定并进入持续失效保护。
+4. enable=false 会锁定并进入持续失效保护，不会立即沉默 CAN。
+5. 当前失效保护是空挡、转向中位、零油门、100% 刹车、不请求驻车制动、不请求协议急停。
+6. 当前 require_feedback_before_arm=false，代码允许在反馈不完整时解锁；实车现场必须手动检查 all_valid=true。
+7. 如果控制节点仍在运行，指令超时会触发软件失效保护。
+8. 如果电脑整机掉电、ROS 完全卡死或 CAN4 物理断线，车辆如何处理生命信号中断取决于车辆控制器，必须在架空条件下单独验证。
+
+九、技术参考
+
+1. Linux 内核 SocketCAN 文档说明了 ERROR-ACTIVE、ERROR-WARNING、ERROR-PASSIVE、BUS-OFF、restart-ms 和 ip -details -statistics 错误计数。
+2. ISO 17757:2019 适用于土方机械/矿山自动和半自动系统的安全要求，包括硬件、软件和作业环境。
+3. 重型移动机械的行车制动、备用/紧急制动、驻车制动、方向、安全带和安全装置必须在测试前检查并保持有效。
+
+十、速度闭环完整操作
+
+当前 can3_can4.launch 默认已启动速度闭环和人工/自动指令选择器。
+RQT 人工指令仍发布到 /vehicle/drive_command。
+速度闭环发布到 /vehicle/drive_command/automatic。
+底层 CAN 发送节点只订阅 /vehicle/drive_command/selected。
+
+步骤 1：编译并启动 dry-run 双 CAN 系统
+
+cd /home/xiaoa/桌面/catkin_ws
+catkin_make --pkg vehicle_can
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+roslaunch vehicle_can can3_can4.launch dry_run:=true
+
+步骤 2：在新终端持续发布安全的空挡零速目标
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic pub -r 20 /vehicle/speed_control/command vehicle_can/SpeedControlCommand "{enable: true, gear: 0, target_speed_kph: 0.0, steering_percent: 0.0}"
+
+这个终端必须保持运行，不能按 Ctrl+C。
+更推荐在 rqt_publisher 中选择 /vehicle/speed_control/command，
+类型选择 vehicle_can/SpeedControlCommand，频率设为 20 Hz。
+先填 enable=true、gear=0、target_speed_kph=0、steering_percent=0，
+然后勾选整条话题左侧的发布复选框。
+
+步骤 3：在新终端选择自动速度闭环来源
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_command_mux/select_auto "data: true"
+
+正常应返回 selected automatic source。每次切换来源都会强制取消当前解锁（armed=false）。
+
+步骤 4：检查选择后指令和闭环状态
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/drive_command/selected
+
+确认 enable=True、gear=0、throttle_percent=0。然后执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo -n 1 /vehicle/speed_control/status
+
+确认没有 vehicle state missing、VCU speed invalid/stale 或 travel direction invalid/stale。
+
+步骤 5：执行软件解锁
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+步骤 6：在 rqt_publisher 中修改持续发布的目标
+
+先在虚拟测试验证。实车必须是空旷低速区、司机在位、硬件急停有效，
+并完成驻车制动与挡位状态检查。前进 1 km/h 目标为：
+当前配置按“停车制动阀 ON=驻车制动已施加”处理；该值必须通过实车施加/释放驻车制动的变化再确认。
+如果 UI 闭环状态为 WAITING_FOR_PARKING_RELEASE，节点只会保持零油门和 20% 刹车，不会起步。
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic pub -r 20 /vehicle/speed_control/command vehicle_can/SpeedControlCommand "{enable: true, gear: 1, target_speed_kph: 1.0, steering_percent: 0.0}"
+
+实车解锁后不建议用 Ctrl+C 停掉一条 rostopic pub 再输入新命令。
+因为目标指令中断超过 0.2 s 会立即取消解锁并进入失效制动。
+实车调速应在同一个正在 20 Hz 发布的 rqt_publisher 项中直接修改字段。
+
+步骤 7：观察 UI 或终端
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rostopic echo /vehicle/speed_control/status
+
+应同时观察 requested_speed_kph、limited_target_speed_kph、actual_speed_kph、
+error_kph、throttle_percent、brake_percent、state 和 fault_reason。
+
+步骤 8：闭环正常停车
+
+保持原发布终端运行，将 target_speed_kph 改为 0.0，挡位先保持当前方向。
+等 actual_speed_kph=0、state=STOPPED_HOLD 后，再改为 gear=0。
+
+步骤 9：切回 RQT 人工来源
+
+先确保 RQT 在 /vehicle/drive_command 以 20 Hz 发布 enable=true、gear=0、
+throttle_percent=0 的安全指令，再执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_command_mux/select_auto "data: false"
+
+切换会使发送节点重新进入未解锁状态，检查 /vehicle/drive_command/selected 后必须重新执行：
+
+cd /home/xiaoa/桌面/catkin_ws
+source /home/xiaoa/桌面/catkin_ws/devel/setup.bash
+rosservice call /vehicle/drive_control/set_armed "data: true"
+
+速度闭环参数在 config/speed_control.yaml。当前油门最大限制 5%、闭环刹车最大 20%，
+都只是保守初值，必须根据实车开环数据和制动标定调整。

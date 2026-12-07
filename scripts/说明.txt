@@ -1,0 +1,10 @@
+  # 终端1：启动建图
+  bash ~/scripts/start_mapping.sh
+
+  # 终端2（建图还在跑的时候）：保存地图
+  bash ~/scripts/save_map.sh
+
+
+
+
+

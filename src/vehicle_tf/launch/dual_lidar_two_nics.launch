@@ -1,0 +1,82 @@
+<launch>
+  <!-- Two independent NICs: each sensor sends UDP to the IP on its own link. -->
+  <arg name="front_ip" default="192.168.1.200"/>
+  <arg name="front_local_ip" default="192.168.1.238"/>
+  <arg name="rear_ip" default="192.168.1.201"/>
+  <arg name="rear_local_ip" default="192.168.1.237"/>
+  <arg name="front_enabled" default="true"/>
+  <arg name="rear_enabled" default="true"/>
+  <arg name="front_lidar_port" default="8500"/>
+  <arg name="front_imu_port" default="8501"/>
+  <arg name="rear_lidar_port" default="8502"/>
+  <arg name="rear_imu_port" default="8503"/>
+  <arg name="timestamp_mode" default="TIME_FROM_ROS_TIME"/>
+  <arg name="lidar_mode" default=" "/>
+  <arg name="point_type" default="original"/>
+  <arg name="proc_mask" default="IMG|PCL|IMU|SCAN|TLM"/>
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="viz" default="true"/>
+  <!-- RViz-only preview when no /vehicle/state is available; disable for real articulation data. -->
+  <arg name="preview_zero_articulation" default="true"/>
+
+  <param name="/use_sim_time" value="false"/>
+
+  <include file="$(find ouster_ros)/launch/sensor.launch" if="$(arg front_enabled)">
+    <!-- libcurl 7.68 does not match CIDR entries such as 192.168.0.0/16 in no_proxy. -->
+    <env name="no_proxy" value="localhost,127.0.0.1,$(arg front_ip)"/>
+    <env name="NO_PROXY" value="localhost,127.0.0.1,$(arg front_ip)"/>
+    <arg name="sensor_hostname" value="$(arg front_ip)"/>
+    <arg name="udp_dest" value="$(arg front_local_ip)"/>
+    <arg name="ouster_ns" value="front/ouster"/>
+    <arg name="sensor_frame" value="front_os_sensor"/>
+    <arg name="lidar_frame" value="front_os_lidar"/>
+    <arg name="imu_frame" value="front_os_imu"/>
+    <arg name="point_cloud_frame" value="front_os_sensor"/>
+    <arg name="lidar_port" value="$(arg front_lidar_port)"/>
+    <arg name="imu_port" value="$(arg front_imu_port)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="lidar_mode" value="$(arg lidar_mode)"/>
+    <arg name="point_type" value="$(arg point_type)"/>
+    <arg name="proc_mask" value="$(arg proc_mask)"/>
+    <arg name="viz" value="false"/>
+  </include>
+
+  <include file="$(find ouster_ros)/launch/sensor.launch" if="$(arg rear_enabled)">
+    <env name="no_proxy" value="localhost,127.0.0.1,$(arg rear_ip)"/>
+    <env name="NO_PROXY" value="localhost,127.0.0.1,$(arg rear_ip)"/>
+    <arg name="sensor_hostname" value="$(arg rear_ip)"/>
+    <arg name="udp_dest" value="$(arg rear_local_ip)"/>
+    <arg name="ouster_ns" value="rear/ouster"/>
+    <arg name="sensor_frame" value="rear_os_sensor"/>
+    <arg name="lidar_frame" value="rear_os_lidar"/>
+    <arg name="imu_frame" value="rear_os_imu"/>
+    <arg name="point_cloud_frame" value="rear_os_sensor"/>
+    <arg name="lidar_port" value="$(arg rear_lidar_port)"/>
+    <arg name="imu_port" value="$(arg rear_imu_port)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="lidar_mode" value="$(arg lidar_mode)"/>
+    <arg name="point_type" value="$(arg point_type)"/>
+    <arg name="proc_mask" value="$(arg proc_mask)"/>
+    <arg name="viz" value="false"/>
+  </include>
+
+  <!-- Real articulation: consume /vehicle/state through the existing TF launch. -->
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch"
+           unless="$(arg preview_zero_articulation)">
+    <arg name="urdf_file" value="$(arg urdf_file)"/>
+  </include>
+  <!-- Preview: publish a zero joint angle only for RViz, with no CAN dependency. -->
+  <group ns="vehicle_tf" if="$(arg preview_zero_articulation)">
+    <param name="robot_description"
+           command="$(find vehicle_tf)/scripts/load_rear_urdf &quot;$(arg urdf_file)&quot;"/>
+    <node pkg="robot_state_publisher" type="robot_state_publisher"
+          name="state_publisher" output="screen" required="true">
+      <param name="use_tf_static" value="true"/>
+      <param name="publish_frequency" value="50.0"/>
+    </node>
+    <node pkg="joint_state_publisher" type="joint_state_publisher"
+          name="rviz_zero_joint_state" output="screen"/>
+  </group>
+  <node if="$(arg viz)" pkg="rviz" type="rviz" name="dual_lidar_rviz"
+        args="-d $(find vehicle_tf)/rviz/dual_lidar.rviz" output="screen"/>
+</launch>

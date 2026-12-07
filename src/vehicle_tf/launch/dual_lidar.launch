@@ -1,0 +1,36 @@
+<launch>
+  <arg name="front_ip" default="192.168.1.200"/>
+  <arg name="rear_ip" default="192.168.1.201"/>
+  <arg name="local_ip" default="192.168.1.237"/>
+  <arg name="front_enabled" default="true"/>
+  <arg name="rear_enabled" default="true"/>
+  <arg name="timestamp_mode" default="TIME_FROM_ROS_TIME"/>
+  <arg name="lidar_mode" default=" "/>
+  <arg name="start_vehicle_tf" default="true"/>
+  <arg name="start_can" default="false"/>
+  <arg name="vcu_channel" default="can_vcu_3"/>
+  <arg name="back_channel" default="can_back_4"/>
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="viz" default="true"/>
+  <!-- Hardware entry: never run alongside Gazebo on the same ROS master. -->
+  <param name="/use_sim_time" value="false"/>
+  <include file="$(find ouster_ros)/launch/dual_sensor.launch">
+    <arg name="front_ip" value="$(arg front_ip)"/>
+    <arg name="rear_ip" value="$(arg rear_ip)"/>
+    <arg name="local_ip" value="$(arg local_ip)"/>
+    <arg name="front_enabled" value="$(arg front_enabled)"/>
+    <arg name="rear_enabled" value="$(arg rear_enabled)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="lidar_mode" value="$(arg lidar_mode)"/>
+  </include>
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch" if="$(arg start_vehicle_tf)">
+    <arg name="urdf_file" value="$(arg urdf_file)"/>
+  </include>
+  <!-- Only receive/parse CAN; no drive command sender is launched. -->
+  <include file="$(find vehicle_can)/launch/multi_can_receivers.launch" if="$(arg start_can)">
+    <arg name="channel_can3" value="$(arg vcu_channel)"/>
+    <arg name="channel_can4" value="$(arg back_channel)"/>
+  </include>
+  <node if="$(arg viz)" pkg="rviz" type="rviz" name="dual_lidar_rviz"
+        args="-d $(find vehicle_tf)/rviz/dual_lidar.rviz" output="screen"/>
+</launch>

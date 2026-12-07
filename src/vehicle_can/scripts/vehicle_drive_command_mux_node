@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Select exactly one manual or automatic DriveCommand source."""
+
+import copy
+import os
+import threading
+
+import rospy
+import rospkg
+from std_msgs.msg import String
+from std_srvs.srv import SetBool, SetBoolResponse
+import yaml
+
+from vehicle_can.msg import DriveCommand
+
+
+class DriveCommandMuxNode:
+    def __init__(self):
+        default_config = os.path.join(
+            rospkg.RosPack().get_path("vehicle_can"),
+            "config",
+            "motion_control.yaml",
+        )
+        config_path = rospy.get_param("~config", default_config)
+        with open(config_path, "r", encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+        mux = config.get("mux", {})
+
+        self._manual_topic = str(
+            rospy.get_param(
+                "~manual_topic", mux.get("manual_topic", "/vehicle/drive_command")
+            )
+        )
+        self._automatic_topic = str(
+            rospy.get_param(
+                "~automatic_topic",
+                mux.get(
+                    "automatic_topic", "/vehicle/drive_command/automatic"
+                ),
+            )
+        )
+        self._selected_topic = str(
+            rospy.get_param(
+                "~selected_topic",
+                mux.get("selected_topic", "/vehicle/drive_command/selected"),
+            )
+        )
+        self._source_timeout = float(
+            rospy.get_param(
+                "~source_timeout_sec", mux.get("source_timeout_sec", 0.2)
+            )
+        )
+        publish_rate = float(
+            rospy.get_param(
+                "~publish_rate_hz", mux.get("publish_rate_hz", 20.0)
+            )
+        )
+        status_topic = str(
+            rospy.get_param(
+                "~active_source_topic",
+                mux.get(
+                    "active_source_topic",
+                    "/vehicle/drive_command_mux/active_source",
+                ),
+            )
+        )
+        service_name = str(
+            rospy.get_param(
+                "~select_auto_service",
+                mux.get(
+                    "select_auto_service",
+                    "/vehicle/drive_command_mux/select_auto",
+                ),
+            )
+        )
+        if publish_rate <= 0.0 or self._source_timeout <= 0.0:
+            raise ValueError("mux publish rate and source timeout must be positive")
+        if len({self._manual_topic, self._automatic_topic, self._selected_topic}) != 3:
+            raise ValueError("manual, automatic and selected topics must be different")
+
+        self._lock = threading.RLock()
+        self._sources = {"manual": None, "automatic": None}
+        self._source_times = {"manual": None, "automatic": None}
+        self._active_source = "manual"
+        self._switch_requires_disarm = False
+
+        self._publisher = rospy.Publisher(
+            self._selected_topic, DriveCommand, queue_size=10
+        )
+        self._status_publisher = rospy.Publisher(
+            status_topic, String, queue_size=10, latch=True
+        )
+        self._manual_subscriber = rospy.Subscriber(
+            self._manual_topic,
+            DriveCommand,
+            lambda message: self._on_command("manual", message),
+            queue_size=10,
+        )
+        self._automatic_subscriber = rospy.Subscriber(
+            self._automatic_topic,
+            DriveCommand,
+            lambda message: self._on_command("automatic", message),
+            queue_size=10,
+        )
+        self._service = rospy.Service(service_name, SetBool, self._on_select_auto)
+        self._timer = rospy.Timer(rospy.Duration(1.0 / publish_rate), self._on_timer)
+        self._publish_source_status("manual (waiting for fresh command)")
+        rospy.logwarn(
+            "Drive command mux ready: manual=%s, automatic=%s, selected=%s; "
+            "default source=manual",
+            self._manual_topic,
+            self._automatic_topic,
+            self._selected_topic,
+        )
+
+    def _on_command(self, source, message):
+        with self._lock:
+            self._sources[source] = copy.deepcopy(message)
+            self._source_times[source] = rospy.Time.now()
+
+    def _is_fresh(self, source, now):
+        stamp = self._source_times[source]
+        if stamp is None or self._sources[source] is None:
+            return False
+        age = (now - stamp).to_sec()
+        return 0.0 <= age <= self._source_timeout
+
+    def _on_select_auto(self, request):
+        source = "automatic" if request.data else "manual"
+        now = rospy.Time.now()
+        with self._lock:
+            changed = self._active_source != source
+            self._active_source = source
+            if changed:
+                # Force one disabled selected command through the low-level
+                # sender. A source change must never inherit an old arm state.
+                self._switch_requires_disarm = True
+            fresh = self._is_fresh(source, now)
+        suffix = "fresh" if fresh else "stale/missing; disabled output"
+        rearm = "; re-arm required" if changed else ""
+        message = "selected {} source ({}{})".format(source, suffix, rearm)
+        self._publish_source_status(message)
+        rospy.logwarn("Drive command mux: %s", message)
+        return SetBoolResponse(True, message)
+
+    @staticmethod
+    def _disabled_command(stamp):
+        command = DriveCommand()
+        command.header.stamp = stamp
+        command.header.frame_id = "command_mux"
+        command.enable = False
+        command.gear = DriveCommand.GEAR_NEUTRAL
+        return command
+
+    def _publish_source_status(self, text):
+        self._status_publisher.publish(String(data=text))
+
+    def _on_timer(self, _event):
+        now = rospy.Time.now()
+        with self._lock:
+            source = self._active_source
+            if self._switch_requires_disarm:
+                command = self._disabled_command(now)
+                self._switch_requires_disarm = False
+            elif self._is_fresh(source, now):
+                command = copy.deepcopy(self._sources[source])
+                command.header.stamp = now
+                command.header.frame_id = "{}_via_mux".format(source)
+            else:
+                command = self._disabled_command(now)
+        self._publisher.publish(command)
+
+
+if __name__ == "__main__":
+    rospy.init_node("vehicle_drive_command_mux_node")
+    try:
+        DriveCommandMuxNode()
+        rospy.spin()
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        rospkg.ResourceNotFound,
+        yaml.YAMLError,
+    ) as error:
+        rospy.logfatal("Cannot start drive command mux: %s", error)
+        raise SystemExit(1)

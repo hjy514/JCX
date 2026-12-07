@@ -1,0 +1,36 @@
+<launch>
+  <arg name="twist_topic" default="/vehicle/signed_twist"/>
+  <arg name="imu_topic" default="/front/ouster/imu"/>
+  <arg name="odom_topic" default="/vehicle/odometry"/>
+  <arg name="odom_frame" default="vehicle_odom"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="publish_tf" default="true"/>
+
+  <!-- VCU speed period is 50 ms; 0.2 s allows normal scheduling jitter. -->
+  <arg name="speed_timeout" default="0.2"/>
+  <arg name="future_tolerance" default="0.1"/>
+  <arg name="max_dt" default="0.2"/>
+  <arg name="max_speed_mps" default="30.0"/>
+
+  <!-- Axis/sign are applied AFTER rotating IMU angular velocity into base_frame. -->
+  <arg name="yaw_rate_axis" default="z"/>
+  <arg name="yaw_rate_sign" default="1.0"/>
+
+  <node pkg="vehicle_can"
+        type="vehicle_odometry_node"
+        name="vehicle_odometry_node"
+        output="screen">
+    <param name="twist_topic" value="$(arg twist_topic)"/>
+    <param name="imu_topic" value="$(arg imu_topic)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="odom_frame" value="$(arg odom_frame)"/>
+    <param name="base_frame" value="$(arg base_frame)"/>
+    <param name="publish_tf" value="$(arg publish_tf)"/>
+    <param name="speed_timeout" value="$(arg speed_timeout)"/>
+    <param name="future_tolerance" value="$(arg future_tolerance)"/>
+    <param name="max_dt" value="$(arg max_dt)"/>
+    <param name="max_speed_mps" value="$(arg max_speed_mps)"/>
+    <param name="yaw_rate_axis" value="$(arg yaw_rate_axis)"/>
+    <param name="yaw_rate_sign" value="$(arg yaw_rate_sign)"/>
+  </node>
+</launch>

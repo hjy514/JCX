@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Create simulation-only controller config; never alter real-vehicle gains."""
+import argparse
+import os
+import tempfile
+import yaml
+from vehicle_sim.geometry import load_geometry
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kind", choices=("motion", "trajectory"))
+    parser.add_argument("source")
+    parser.add_argument("urdf")
+    args = parser.parse_args()
+    with open(args.source, encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if args.kind == "motion":
+        # Simulator's CAN theta is rear-relative-front (right positive), while
+        # drive steering_percent retains the project's positive-left convention.
+        config["steering"]["command_sign"] = -1.0
+    else:
+        geometry = load_geometry(args.urdf)
+        config["vehicle_geometry"]["front_length_m"] = geometry.front_length
+        config["vehicle_geometry"]["rear_length_m"] = geometry.rear_length
+        config["topics"]["odometry"] = "/simulation/control/rear_axle_odometry"
+        config["topics"]["motion_command"] = "/simulation/control/motion_command"
+    descriptor, path = tempfile.mkstemp(prefix="gazebo_vehicle_", suffix=".yaml")
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        yaml.safe_dump(config, stream, allow_unicode=True)
+    # roslaunch command parameters preserve trailing newlines in string values.
+    print(path, end="")

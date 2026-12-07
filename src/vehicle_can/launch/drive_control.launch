@@ -1,0 +1,57 @@
+<launch>
+  <!--
+    无人驾驶 CAN4 行走控制。系统默认 dry-run 且未解锁：
+      1. 持续发布一条 enable=true、空挡、零油门指令；
+      2. 调用 /vehicle/drive_control/set_armed data:=true；
+      3. 完成架空/低速验证后才可令 dry_run:=false。
+
+    can4 为无人驾驶总线，包含 MCU 转发数据，也用于向 VCU 发送指令。
+  -->
+  <arg name="channel" default="can_back_4"/>
+  <arg name="frame_channel" default="can4"/>
+  <arg name="dry_run" default="true"/>
+  <arg name="enable_receiver" default="true"/>
+  <arg name="protocol_file" default="$(find vehicle_can)/config/vehicle.yaml"/>
+  <arg name="control_config" default="$(find vehicle_can)/config/drive_control.yaml"/>
+  <arg name="motion_control_config" default="$(find vehicle_can)/config/motion_control.yaml"/>
+  <arg name="selected_drive_command_topic" default="/vehicle/drive_command/selected"/>
+
+  <group if="$(arg enable_receiver)">
+    <node pkg="vehicle_can"
+          type="can_receiver_node"
+          name="drive_can_receiver_node"
+          output="screen"
+          respawn="true"
+          respawn_delay="2.0">
+      <param name="channel" value="$(arg channel)"/>
+      <param name="frame_channel" value="$(arg frame_channel)"/>
+      <param name="raw_topic" value="/can/$(arg channel)/raw"/>
+    </node>
+  </group>
+
+  <node pkg="vehicle_can"
+        type="vehicle_drive_feedback_node"
+        name="vehicle_drive_feedback_node"
+        output="screen">
+    <param name="protocol_file" value="$(arg protocol_file)"/>
+    <param name="control_config" value="$(arg control_config)"/>
+    <param name="frame_channel" value="$(arg frame_channel)"/>
+    <param name="raw_topic" value="/can/$(arg channel)/raw"/>
+  </node>
+
+  <!-- 单总线 launch 没有 CAN3 车速状态，因此只启动指令选择器。 -->
+  <include file="$(find vehicle_can)/launch/motion_control.launch">
+    <arg name="config" value="$(arg motion_control_config)"/>
+    <arg name="enable_motion_controller" value="false"/>
+  </include>
+
+  <node pkg="vehicle_can"
+        type="vehicle_drive_control_node"
+        name="vehicle_drive_control_node"
+        output="screen">
+    <param name="control_config" value="$(arg control_config)"/>
+    <param name="channel" value="$(arg channel)"/>
+    <param name="dry_run" value="$(arg dry_run)"/>
+    <param name="command_topic" value="$(arg selected_drive_command_topic)"/>
+  </node>
+</launch>

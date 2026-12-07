@@ -1,0 +1,28 @@
+<launch>
+  <arg name="channel" default="can_vcu_3"/>
+  <arg name="frame_channel" default="can3"/>
+  <arg name="protocol_file" default="$(find vehicle_can)/config/vehicle.yaml"/>
+  <arg name="state_timeout_sec" default="0.5"/>
+  <arg name="speed_variance" default="0.25"/>
+
+  <node pkg="vehicle_can"
+        type="can_receiver_node"
+        name="can_receiver_node"
+        output="screen"
+        respawn="true"
+        respawn_delay="2.0">
+    <param name="channel" value="$(arg channel)"/>
+    <param name="frame_channel" value="$(arg frame_channel)"/>
+    <param name="raw_topic" value="/can/raw"/>
+  </node>
+
+  <node pkg="vehicle_can"
+        type="vehicle_parser_node"
+        name="vehicle_parser_node"
+        output="screen">
+    <param name="protocol_file" value="$(arg protocol_file)"/>
+    <param name="raw_topic" value="/can/raw"/>
+    <param name="state_timeout_sec" value="$(arg state_timeout_sec)"/>
+    <param name="speed_variance" value="$(arg speed_variance)"/>
+  </node>
+</launch>

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Read rear sensor/IMU extrinsics from TF before starting unmodified LIO-RF."""
+import os
+import math
+import signal
+import subprocess
+import time
+
+import rospy
+import tf2_ros
+from vehicle_tf.pose_math import pose_matrix
+
+
+def main():
+    rospy.init_node("start_rear_mapping")
+    sensor_frame = rospy.get_param("~sensor_frame", "rear_os_sensor")
+    imu_frame = rospy.get_param("~imu_frame", "rear_os_imu")
+    timeout = float(rospy.get_param("~startup_timeout", 30.0))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("startup_timeout must be positive and finite")
+    buffer = tf2_ros.Buffer()
+    listener = tf2_ros.TransformListener(buffer)
+    deadline = time.monotonic() + timeout
+    while not rospy.is_shutdown():
+        try:
+            transform = buffer.lookup_transform(sensor_frame, imu_frame, rospy.Time(),
+                                                rospy.Duration(0.0)).transform
+            matrix = pose_matrix(transform.translation, transform.rotation)
+            break
+        except tf2_ros.TransformException:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("No rear sensor/IMU TF; start the rear Ouster driver first")
+            time.sleep(0.1)
+    else:
+        return
+    # LIO's preintegration models the IMU origin translated from the cloud origin;
+    # extRot rotates measured IMU vectors into the cloud axes. Do not use front
+    # axle extrinsics here and do not copy sample metadata from a different unit.
+    rospy.set_param("/liorf/extrinsicRot", matrix[:3, :3].reshape(9).tolist())
+    rospy.set_param("/liorf/extrinsicTrans", matrix[:3, 3].tolist())
+    rospy.set_param("/liorf/extrinsicRPY", matrix[:3, :3].T.reshape(9).tolist())
+    rospy.loginfo("LIO rear internal extrinsics loaded from TF %s <- %s",
+                  sensor_frame, imu_frame)
+    child = subprocess.Popen(["roslaunch", "vehicle_tf", "liorf_modules.launch"],
+                             start_new_session=True)
+
+    def stop():
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGINT)
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGTERM)
+    rospy.on_shutdown(stop)
+    try:
+        while not rospy.is_shutdown() and child.poll() is None:
+            time.sleep(0.1)
+        if not rospy.is_shutdown():
+            raise RuntimeError("LIO launch exited with code %s" % child.returncode)
+    finally:
+        stop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError) as error:
+        rospy.logfatal("Rear mapping startup failed: %s", error)
+        raise SystemExit(1)

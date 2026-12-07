@@ -1,0 +1,23 @@
+<launch>
+  <!-- 唯一车辆外参入口：前感知、后建图定位共用。雷达内部 TF 仍由驱动发布。 -->
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="state_topic" default="/vehicle/state"/>
+  <arg name="state_timeout" default="0.5"/>
+  <arg name="future_tolerance" default="0.1"/>
+  <group ns="vehicle_tf">
+    <param name="robot_description"
+           command="$(find vehicle_tf)/scripts/load_rear_urdf &quot;$(arg urdf_file)&quot;"/>
+    <node pkg="robot_state_publisher" type="robot_state_publisher"
+          name="state_publisher" output="screen" required="true">
+      <param name="use_tf_static" value="true"/>
+      <param name="publish_frequency" value="50.0"/>
+    </node>
+    <node pkg="vehicle_tf" type="articulation_joint_node"
+          name="articulation_joint_node" output="screen" required="true">
+      <param name="urdf_file" value="$(arg urdf_file)"/>
+      <param name="state_topic" value="$(arg state_topic)"/>
+      <param name="state_timeout" value="$(arg state_timeout)"/>
+      <param name="future_tolerance" value="$(arg future_tolerance)"/>
+    </node>
+  </group>
+</launch>

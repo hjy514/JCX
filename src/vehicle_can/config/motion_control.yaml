@@ -1,0 +1,58 @@
+# 车辆统一运动闭环：速度 PI + 铰接角位置外环。
+# 参数是保守初值，实车仅允许在空挡/低速下逐项标定。
+
+topics:
+  target: /vehicle/motion_control/command
+  vehicle_state: /vehicle/state
+  automatic_drive_command: /vehicle/drive_command/automatic
+  status: /vehicle/motion_control/status
+
+runtime:
+  control_rate_hz: 20.0
+  target_command_timeout_sec: 0.2
+  vehicle_state_timeout_sec: 0.2
+
+speed:
+  maximum_target_speed_kph: 8.0
+  target_acceleration_limit_kph_s: 0.5
+  target_deceleration_limit_kph_s: 1.0
+  speed_deadband_kph: 0.5
+  stop_speed_threshold_kph: 0.5
+  throttle_kp: 3.0
+  throttle_ki: 0.2
+  throttle_integral_limit: 10.0
+  maximum_throttle_percent: 5.0
+  brake_kp: 5.0
+  brake_ki: 0.2
+  brake_integral_limit: 20.0
+  maximum_brake_percent: 20.0
+  stopped_hold_brake_percent: 20.0
+
+steering:
+  # steering_percent > 0 实车确认为左转。
+  command_sign: 1.0
+  kp_percent_per_deg: 1.0
+  stop_deadband_deg: 0.3
+  restart_error_deg: 0.8
+  # 实测 |steering_percent| < 30 时液压转向不动作。
+  minimum_effective_percent: 30.0
+  maximum_percent: 35.0
+  # 控制目标留出机械极限余量。
+  maximum_target_left_deg: 35.0
+  maximum_target_right_deg: -35.0
+  # 实测：左极限约 +38.32 deg，右极限约 -40.52 deg。
+  actual_limit_left_deg: 38.0
+  actual_limit_right_deg: -40.0
+
+safety:
+  require_parking_brake_valve_feedback: true
+  parking_brake_applied_value: true
+
+mux:
+  manual_topic: /vehicle/drive_command
+  automatic_topic: /vehicle/drive_command/automatic
+  selected_topic: /vehicle/drive_command/selected
+  active_source_topic: /vehicle/drive_command_mux/active_source
+  select_auto_service: /vehicle/drive_command_mux/select_auto
+  publish_rate_hz: 20.0
+  source_timeout_sec: 0.2

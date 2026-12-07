@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Load a YAML centerline and publish a speed-annotated trajectory."""
+
+import math
+import os
+import threading
+
+import rospy
+import rospkg
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path
+from std_srvs.srv import Trigger, TriggerResponse
+
+from mine_autonomy.msg import Trajectory, TrajectoryPoint
+from mine_autonomy.route import RouteError, load_route
+
+
+def _quaternion_from_yaw(yaw):
+    half = 0.5 * float(yaw)
+    return 0.0, 0.0, math.sin(half), math.cos(half)
+
+
+class RoutePublisherNode:
+    def __init__(self):
+        package_path = rospkg.RosPack().get_path("mine_autonomy")
+        self._route_file = rospy.get_param(
+            "~route_file",
+            os.path.join(package_path, "config", "routes", "demo_s_route.yaml"),
+        )
+        self._trajectory_topic = str(
+            rospy.get_param("~trajectory_topic", "/planning/trajectory")
+        ).strip()
+        self._path_topic = str(
+            rospy.get_param("~path_topic", "/planning/path")
+        ).strip()
+        if not self._trajectory_topic or not self._path_topic:
+            raise ValueError("route output topics must not be empty")
+
+        self._lock = threading.RLock()
+        self._trajectory = None
+        self._path = None
+        self._trajectory_publisher = rospy.Publisher(
+            self._trajectory_topic, Trajectory, queue_size=1, latch=True
+        )
+        self._path_publisher = rospy.Publisher(
+            self._path_topic, Path, queue_size=1, latch=True
+        )
+        self._reload_service = rospy.Service(
+            "~reload", Trigger, self._on_reload
+        )
+        self._reload()
+
+    def _reload(self):
+        definition = load_route(self._route_file)
+        now = rospy.Time.now()
+        trajectory = Trajectory()
+        trajectory.header.stamp = now
+        trajectory.header.frame_id = definition.frame_id
+        trajectory.loop = definition.loop
+
+        path = Path()
+        path.header = trajectory.header
+        for index, item in enumerate(definition.waypoints):
+            point = TrajectoryPoint()
+            point.pose.position.x = item.x
+            point.pose.position.y = item.y
+            point.pose.position.z = 0.0
+            quaternion = _quaternion_from_yaw(item.yaw)
+            point.pose.orientation.x = quaternion[0]
+            point.pose.orientation.y = quaternion[1]
+            point.pose.orientation.z = quaternion[2]
+            point.pose.orientation.w = quaternion[3]
+            point.target_speed_kph = item.speed_kph
+            point.curvature = item.curvature
+            point.gear = item.gear
+            point.stop = item.stop
+            trajectory.points.append(point)
+
+            pose = PoseStamped()
+            pose.header.stamp = now
+            pose.header.frame_id = definition.frame_id
+            pose.header.seq = index
+            pose.pose = point.pose
+            path.poses.append(pose)
+
+        with self._lock:
+            self._trajectory = trajectory
+            self._path = path
+        self._trajectory_publisher.publish(trajectory)
+        self._path_publisher.publish(path)
+        rospy.loginfo(
+            "Route loaded: %s, frame=%s, points=%d, loop=%s",
+            self._route_file,
+            definition.frame_id,
+            len(trajectory.points),
+            definition.loop,
+        )
+
+    def _on_reload(self, _request):
+        try:
+            self._reload()
+        except (RouteError, OSError, ValueError) as error:
+            rospy.logerr("Route reload failed: %s", error)
+            return TriggerResponse(success=False, message=str(error))
+        return TriggerResponse(success=True, message="route reloaded")
+
+
+if __name__ == "__main__":
+    rospy.init_node("route_publisher_node")
+    try:
+        RoutePublisherNode()
+        rospy.spin()
+    except (RouteError, OSError, ValueError, rospkg.ResourceNotFound) as error:
+        rospy.logfatal("Cannot start route publisher: %s", error)
+        raise SystemExit(1)
+

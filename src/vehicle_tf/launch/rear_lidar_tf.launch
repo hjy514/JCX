@@ -1,0 +1,14 @@
+<launch>
+  <!-- 兼容旧命令；现在统一发布前后雷达车辆外参，不要与 vehicle_tf.launch 同时启动。 -->
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="state_topic" default="/vehicle/state"/>
+  <arg name="state_timeout" default="0.5"/>
+  <arg name="future_tolerance" default="0.1"/>
+
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch">
+    <arg name="urdf_file" value="$(arg urdf_file)"/>
+    <arg name="state_topic" value="$(arg state_topic)"/>
+    <arg name="state_timeout" value="$(arg state_timeout)"/>
+    <arg name="future_tolerance" value="$(arg future_tolerance)"/>
+  </include>
+</launch>

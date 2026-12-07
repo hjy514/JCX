@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Read one SocketCAN bus and publish ``vehicle_can/CanFrame`` messages."""
+
+import can
+import rospy
+
+from vehicle_can.msg import CanFrame
+
+
+class CanReceiverNode:
+    def __init__(self):
+        self._channel = str(
+            rospy.get_param("~channel", "can_vcu_3")
+        ).strip()
+        if not self._channel:
+            raise ValueError("~channel must not be empty")
+        self._frame_channel = str(
+            rospy.get_param("~frame_channel", self._channel)
+        ).strip()
+        if not self._frame_channel:
+            raise ValueError("~frame_channel must not be empty")
+        topic = rospy.get_param("~raw_topic", "/can/raw")
+        self._receive_timeout = float(rospy.get_param("~receive_timeout", 0.1))
+        self._publisher = rospy.Publisher(topic, CanFrame, queue_size=1000)
+        self._bus = can.interface.Bus(
+            channel=self._channel, interface="socketcan"
+        )
+        rospy.on_shutdown(self.shutdown)
+        rospy.loginfo(
+            "SocketCAN receiver started: %s (%s) -> %s",
+            self._channel,
+            self._frame_channel,
+            topic,
+        )
+
+    def run(self):
+        while not rospy.is_shutdown():
+            frame = self._bus.recv(timeout=self._receive_timeout)
+            if frame is None:
+                continue
+            self._publish(frame)
+
+    def _publish(self, frame):
+        message = CanFrame()
+        message.header.stamp = (
+            rospy.Time.from_sec(frame.timestamp)
+            if frame.timestamp > 0
+            else rospy.Time.now()
+        )
+        message.header.frame_id = self._frame_channel
+        message.channel = self._frame_channel
+        message.id = frame.arbitration_id
+        message.is_extended = frame.is_extended_id
+        message.is_rtr = frame.is_remote_frame
+        message.is_error = frame.is_error_frame
+        message.dlc = min(frame.dlc, 8)
+        padded = list(frame.data[:8])
+        message.data = padded + [0] * (8 - len(padded))
+        self._publisher.publish(message)
+
+    def shutdown(self):
+        if getattr(self, "_bus", None) is not None:
+            self._bus.shutdown()
+            self._bus = None
+
+
+if __name__ == "__main__":
+    rospy.init_node("can_receiver_node")
+    try:
+        CanReceiverNode().run()
+    except (can.CanError, OSError, ValueError) as error:
+        rospy.logfatal("Cannot use SocketCAN interface: %s", error)
+        raise SystemExit(1)

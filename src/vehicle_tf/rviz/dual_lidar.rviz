@@ -1,0 +1,60 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+  - Class: rviz/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Fixed Frame: base_link
+    Background Color: 35; 40; 48
+    Frame Rate: 20
+  Displays:
+    - Class: rviz/Grid
+      Name: Ground Grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 40
+    - Class: rviz/TF
+      Name: Vehicle TF
+      Enabled: true
+      Show Names: true
+      Show Axes: true
+      Show Arrows: true
+      Marker Scale: 0.5
+    - Class: rviz/PointCloud2
+      Name: Front Lidar - Green
+      Enabled: true
+      Topic: /front/ouster/points
+      Position Transformer: XYZ
+      Color Transformer: FlatColor
+      Color: 70; 230; 120
+      Style: Points
+      Size (m): 0.03
+      Queue Size: 5
+      Decay Time: 0
+    - Class: rviz/PointCloud2
+      Name: Rear Lidar - Magenta
+      Enabled: true
+      Topic: /rear/ouster/points
+      Position Transformer: XYZ
+      Color Transformer: FlatColor
+      Color: 230; 90; 210
+      Style: Points
+      Size (m): 0.03
+      Queue Size: 5
+      Decay Time: 0
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Distance: 20
+      Pitch: 0.65
+      Yaw: 0.9
+      Focal Point: {X: -2, Y: 0, Z: 1}
+Window Geometry:
+  Width: 1280
+  Height: 850

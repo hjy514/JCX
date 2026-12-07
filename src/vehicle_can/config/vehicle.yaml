@@ -1,0 +1,414 @@
+# 3 立方电动铲运机 CAN 接收协议
+# 数据源：
+#   - VCU/无人驾驶本地内容工作表：VCU、倾角传感器和转角编码器状态
+#   - MCU驱动工作表：第 3、4 行
+#
+# 当前只接入两条物理总线：
+#   物理 can_vcu_3 -> 逻辑 can3 -> VCU 数据 CAN
+#   物理 can_back_4 -> 逻辑 can4 -> 无人驾驶 CAN（含 MCU 转发数据，同时用于给 VCU 发指令）
+# frames.channel 直接使用 can3/can4，必须与接收节点的 frame_channel 一致。
+
+interfaces:
+  can3:
+    description: VCU 数据 CAN
+    channel: can_vcu_3
+    bitrate: 250000
+  can4:
+    description: 无人驾驶 CAN，含 MCU 转发与 VCU 控制
+    channel: can_back_4
+    bitrate: 250000
+
+# 仅在帧没有 period_ms 时使用；正常情况下解析节点按 3 倍报文周期判断超时。
+state_timeout_sec: 0.5
+
+# 转角编码器实车标定。车辆回中时绝对角度为 0 deg；
+# 左转时绝对角度从 360 deg 向下减小，因此取 sign=-1。
+steering_encoder_calibration:
+  center_deg: 0.0
+  sign: -1.0
+  zero_deadband_deg: 0.1
+
+frames:
+  # VCU 第 14 行：VCU_state1，周期 100 ms
+  vcu_state_1:
+    channel: can3
+    id: 0x180180D2
+    extended: true
+    period_ms: 100
+    signals:
+      parking_brake_valve:
+        description: 停车制动阀状态（0 关闭，1 开启）
+        role: parking_brake_valve_active
+        start_bit: 0
+        length: 1
+        byte_order: little_endian
+      shift_down_button:
+        description: 减档按键状态
+        role: shift_down_button
+        start_bit: 9
+        length: 1
+        byte_order: little_endian
+        factor: 1.0
+        offset: 0.0
+      shift_up_button:
+        description: 加档按键状态
+        role: shift_up_button
+        start_bit: 10
+        length: 1
+        byte_order: little_endian
+        factor: 1.0
+        offset: 0.0
+      start_button:
+        description: Start 状态（0 未按下，1 按下）
+        role: start_button
+        start_bit: 7
+        length: 1
+        byte_order: little_endian
+      horn_button:
+        description: 喇叭按键状态（0 未按下，1 按下）
+        role: horn_button
+        start_bit: 12
+        length: 1
+        byte_order: little_endian
+      parking_brake_button:
+        description: 停车制动按钮状态
+        role: parking_brake_button
+        start_bit: 13
+        length: 1
+        byte_order: little_endian
+        factor: 1.0
+        offset: 0.0
+      travel_direction:
+        description: 行驶方向档位状态
+        role: travel_direction
+        start_bit: 16
+        length: 2
+        byte_order: little_endian
+        choices:
+          0: N
+          1: F
+          2: R
+          3: INVALID
+      key_position:
+        description: 钥匙档位信号状态
+        role: key_position
+        start_bit: 18
+        length: 2
+        byte_order: little_endian
+        choices:
+          0: INVALID
+          1: ACC
+          2: "ON"
+          3: START
+      manual_remote_status:
+        description: 手动/遥控状态
+        role: manual_remote_mode
+        start_bit: 20
+        length: 2
+        byte_order: little_endian
+        choices:
+          0: INVALID
+          1: MANUAL
+          2: REMOTE
+          3: INVALID
+      brake_switch:
+        description: 刹车开关状态
+        role: brake_active
+        start_bit: 27
+        length: 1
+        byte_order: little_endian
+        factor: 1.0
+        offset: 0.0
+      current_gear:
+        description: 当前挡位状态
+        role: current_gear
+        start_bit: 40
+        length: 3
+        byte_order: little_endian
+        choices:
+          0: N
+          1: "1"
+          2: "2"
+          3: "3"
+          4: "4"
+          5: INVALID
+          6: INVALID
+          7: INVALID
+
+  # VCU 第 67 行：VCU_state4，周期 500 ms
+  vcu_state_4:
+    channel: can3
+    id: 0x180480D2
+    extended: true
+    period_ms: 500
+    signals:
+      brake_pedal_pressure:
+        description: 制动踏板压力
+        role: brake_pressure
+        start_bit: 0
+        length: 16
+        byte_order: little_endian
+        factor: 0.1
+        offset: 0.0
+        unit: bar
+      steering_pump_pressure:
+        description: 转向泵压力
+        role: steering_pump_pressure
+        start_bit: 16
+        length: 16
+        byte_order: little_endian
+        factor: 0.1
+        offset: 0.0
+        unit: bar
+
+  # VCU 第 125 行：VCU_state14，周期 50 ms
+  vcu_state_14:
+    channel: can3
+    id: 0x180E80D2
+    extended: true
+    period_ms: 50
+    signals:
+      vehicle_speed:
+        description: 车速
+        role: speed
+        start_bit: 40
+        length: 8
+        byte_order: little_endian
+        factor: 1.0
+        offset: 0.0
+        unit: km/h
+
+  # 无人驾驶本地内容：倾角传感器1，周期 100 ms，标准帧。
+  vehicle_inclinometer:
+    channel: can4
+    id: 0x111
+    extended: false
+    period_ms: 100
+    signals:
+      vehicle_tilt_x:
+        description: 整车倾角传感器 X 轴实时值
+        role: vehicle_tilt_x
+        start_bit: 0
+        length: 16
+        byte_order: little_endian
+        ones_complement: true
+        factor: 0.01
+        unit: deg
+      vehicle_tilt_y:
+        description: 整车倾角传感器 Y 轴实时值
+        role: vehicle_tilt_y
+        start_bit: 16
+        length: 16
+        byte_order: little_endian
+        ones_complement: true
+        factor: 0.01
+        unit: deg
+
+  # 无人驾驶本地内容：转角传感器。备注规定组合 byte0/1 后只取低 12 位。
+  steering_encoder:
+    channel: can4
+    id: 0x18163011
+    extended: true
+    period_ms: 100
+    signals:
+      steering_encoder_angle:
+        description: 编码器角度（低 12 位 / 4096 * 360）
+        role: steering_encoder_angle
+        start_bit: 0
+        length: 12
+        byte_order: little_endian
+        factor: 0.087890625
+        unit: deg
+
+  # MCU驱动第 2 行：MCU_state1，周期 10 ms
+  mcu_state_1:
+    # MCU 报文由无人驾驶 CAN4 转发。
+    channel: can4
+    id: 0x18FF41F0
+    extended: true
+    period_ms: 10
+    signals:
+      motor_speed:
+        description: 电机转速
+        role: motor_speed
+        start_bit: 0
+        length: 16
+        byte_order: little_endian
+        factor: 1.0
+        offset: -6000.0
+        unit: rpm
+      motor_torque:
+        description: 电机扭矩
+        role: motor_torque
+        start_bit: 16
+        length: 16
+        byte_order: little_endian
+        factor: 1.0
+        offset: -3200.0
+        unit: Nm
+
+  # 无人驾驶远程开关内容（状态反馈）：Remote_state1_feedback。
+  drive_switch_feedback:
+    channel: can4
+    id: 0x18148011
+    extended: true
+    period_ms: 100
+    signals:
+      drive_engine_start_switch_feedback:
+        description: 发动机启动状态反馈
+        role: drive_engine_start_switch_feedback
+        start_bit: 0
+        length: 1
+        byte_order: little_endian
+      drive_engine_stop_switch_feedback:
+        description: 发动机停止状态反馈
+        role: drive_engine_stop_switch_feedback
+        start_bit: 1
+        length: 1
+        byte_order: little_endian
+      drive_neutral_request_feedback:
+        description: 空挡状态反馈
+        role: drive_neutral_request_feedback
+        start_bit: 3
+        length: 1
+        byte_order: little_endian
+      drive_manual_auto_switch_feedback:
+        description: 手动档/自动档切换状态反馈
+        role: drive_manual_auto_switch_feedback
+        start_bit: 4
+        length: 1
+        byte_order: little_endian
+      drive_front_light_switch_feedback:
+        description: 前灯状态反馈
+        role: drive_front_light_switch_feedback
+        start_bit: 8
+        length: 1
+        byte_order: little_endian
+      drive_rear_light_switch_feedback:
+        description: 后灯状态反馈
+        role: drive_rear_light_switch_feedback
+        start_bit: 9
+        length: 1
+        byte_order: little_endian
+      drive_high_low_beam_switch_feedback:
+        description: 远近光灯/铲运机角灯状态反馈
+        role: drive_high_low_beam_switch_feedback
+        start_bit: 10
+        length: 1
+        byte_order: little_endian
+      drive_power_on_f3_switch_feedback:
+        description: F3 上电 ON 状态反馈
+        role: drive_power_on_f3_switch_feedback
+        start_bit: 16
+        length: 1
+        byte_order: little_endian
+      drive_emergency_stop_feedback:
+        description: 急停状态反馈
+        role: drive_emergency_stop_feedback
+        start_bit: 17
+        length: 1
+        byte_order: little_endian
+      drive_parking_brake_request_feedback:
+        description: 驻车制动/驻车解除开关状态反馈
+        role: drive_parking_brake_request_feedback
+        start_bit: 18
+        length: 1
+        byte_order: little_endian
+      drive_gear_up_request_feedback:
+        description: 档位加状态反馈
+        role: drive_gear_up_request_feedback
+        start_bit: 19
+        length: 1
+        byte_order: little_endian
+      drive_gear_down_request_feedback:
+        description: 档位减状态反馈
+        role: drive_gear_down_request_feedback
+        start_bit: 20
+        length: 1
+        byte_order: little_endian
+      drive_left_turn_light_request_feedback:
+        description: 左转向灯状态反馈
+        role: drive_left_turn_light_request_feedback
+        start_bit: 21
+        length: 1
+        byte_order: little_endian
+      drive_right_turn_light_request_feedback:
+        description: 右转向灯状态反馈
+        role: drive_right_turn_light_request_feedback
+        start_bit: 22
+        length: 1
+        byte_order: little_endian
+      drive_reverse_light_request_feedback:
+        description: 倒车灯状态反馈
+        role: drive_reverse_light_request_feedback
+        start_bit: 23
+        length: 1
+        byte_order: little_endian
+      drive_horn_request_feedback:
+        description: 喇叭状态反馈
+        role: drive_horn_request_feedback
+        start_bit: 24
+        length: 1
+        byte_order: little_endian
+      drive_forward_request_feedback:
+        description: 前进挡状态反馈
+        role: drive_forward_request_feedback
+        start_bit: 25
+        length: 1
+        byte_order: little_endian
+      drive_reverse_request_feedback:
+        description: 后退挡状态反馈
+        role: drive_reverse_request_feedback
+        start_bit: 26
+        length: 1
+        byte_order: little_endian
+
+  # Remote_state2_feedback。大臂和铲斗仅用于检查固定中位 2500。
+  drive_joystick_feedback:
+    channel: can4
+    id: 0x18158011
+    extended: true
+    period_ms: 100
+    signals:
+      drive_steering_raw_feedback:
+        description: 转向输入反馈
+        role: drive_steering_raw_feedback
+        start_bit: 0
+        length: 16
+        byte_order: little_endian
+      drive_boom_raw_feedback:
+        description: 大臂中位反馈
+        role: drive_boom_raw_feedback
+        start_bit: 16
+        length: 16
+        byte_order: little_endian
+      drive_bucket_raw_feedback:
+        description: 铲斗中位反馈
+        role: drive_bucket_raw_feedback
+        start_bit: 32
+        length: 16
+        byte_order: little_endian
+
+  # Remote_state3_feedback。确认后的换算为 0..1000 raw -> 0..100 %。
+  drive_pedal_feedback:
+    channel: can4
+    id: 0x18168011
+    extended: true
+    period_ms: 100
+    signals:
+      drive_throttle_feedback:
+        description: 油门百分比反馈
+        role: drive_throttle_feedback
+        start_bit: 0
+        length: 16
+        byte_order: little_endian
+        factor: 0.1
+        unit: "%"
+      drive_brake_feedback:
+        description: 刹车百分比反馈
+        role: drive_brake_feedback
+        start_bit: 16
+        length: 16
+        byte_order: little_endian
+        factor: 0.1
+        unit: "%"

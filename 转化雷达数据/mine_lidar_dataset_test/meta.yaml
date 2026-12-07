@@ -1,0 +1,14 @@
+dataset_type: mine_ouster_lidar
+source_bag: mine_map_20260630_191534.bag
+lidar_topic: /ouster/points
+point_format: [x, y, z, intensity]
+point_dtype: float32
+coordinate: X=front, Y=left, Z=up
+bev_x: Y
+bev_y: -X
+default_z_threshold: -0.6
+x_max_left_right_m: 16
+y_max_front_m: 32
+pixels_per_meter: 8
+num_frames: 3
+stride: 1

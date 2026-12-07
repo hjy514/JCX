@@ -1,0 +1,21 @@
+<launch>
+  <!-- 统一速度/转向闭环与人工/自动指令选择。 -->
+  <arg name="config" default="$(find vehicle_can)/config/motion_control.yaml"/>
+  <arg name="enable_motion_controller" default="true"/>
+
+  <node pkg="vehicle_can"
+        type="vehicle_drive_command_mux_node"
+        name="vehicle_drive_command_mux_node"
+        output="screen">
+    <param name="config" value="$(arg config)"/>
+  </node>
+
+  <group if="$(arg enable_motion_controller)">
+    <node pkg="vehicle_can"
+          type="vehicle_motion_controller_node"
+          name="vehicle_motion_controller_node"
+          output="screen">
+      <param name="config" value="$(arg config)"/>
+    </node>
+  </group>
+</launch>

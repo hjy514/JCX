@@ -1,0 +1,5 @@
+scripts  这是运行命令的脚本  一键启动的所有脚本
+
+check_lidar_coord.py   这个是检查雷达的xyz坐标的脚本   x=前  y=左  z=上   对于这个算法的输入不需要进行修改
+
+compare_imu.py  这个是为了对比建图  定位开不开imu的脚本

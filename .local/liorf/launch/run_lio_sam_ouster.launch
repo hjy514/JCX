@@ -1,0 +1,29 @@
+<launch>
+
+    <arg name="project" default="liorf"/>
+    
+    <!-- Parameters -->
+    <rosparam file="$(find liorf)/config/lio_sam_ouster.yaml" command="load" />
+    
+    <!--小车调试阶段   lioef的base_link暂时与ouster的os_sensor重和 -->
+    <node pkg="tf2_ros"
+          type="static_transform_publisher"
+          name="base_link_to_os_sensor"
+          args="0 0 0 0 0 0 1 base_link os_sensor" />
+
+    <!--雷达位于前桥中心后方1.2米  横向位于车辆中心  高出前桥轴心1.8米  雷达方向与车辆方向一致 -->
+    <!--args="-1.2 0 1.8 0 0 0 1 base_link os_sensor" />-->
+
+    <!--- LOAM -->
+    <include file="$(find liorf)/launch/include/module_loam.launch" />
+
+    <!--- Robot State TF -->
+    <!-- <include file="$(find liorf)/launch/include/module_robot_state_publisher.launch" /> -->
+
+    <!--- Run Navsat -->
+    <!-- <include file="$(find liorf)/launch/include/module_navsat.launch" /> -->
+
+    <!--- Run Rviz-->
+    <include file="$(find liorf)/launch/include/module_rviz.launch" />
+
+</launch>

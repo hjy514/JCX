@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""模拟车速发布：输出 /vehicle/signed_twist（TwistWithCovarianceStamped）。
+
+在没有 CAN 总线的电脑上替代 vehicle_parser_node，让 hdl_localization 的
+轮速预测链路能跑通。
+
+用法：
+  rosrun vehicle_can sim_speed_publisher _speed_kph:=5.0 _direction:=F
+
+也可以 rosrun rqt_reconfigure rqt_reconfigure 实时调速。
+"""
+
+import math
+
+import rospy
+from geometry_msgs.msg import TwistWithCovarianceStamped
+from sensor_msgs.msg import Imu
+from vehicle_can.motion import VALID_TRAVEL_DIRECTIONS, signed_speed_mps
+
+
+class SimSpeedPublisher:
+    def __init__(self):
+        self._direction = str(
+            rospy.get_param("~direction", "F")
+        ).upper()
+        self._speed_kph = float(rospy.get_param("~speed_kph", 3.6))
+        self._speed_variance = float(rospy.get_param("~speed_variance", 0.25))
+        self._publish_rate = float(rospy.get_param("~publish_rate", 20.0))
+        self._speed_noise_std = float(rospy.get_param("~speed_noise_std", 0.0))
+        self._frame_id = str(rospy.get_param("~frame_id", "base_link"))
+        self._stamp_from_imu = bool(
+            rospy.get_param("~stamp_from_imu", False)
+        )
+        self._imu_topic = str(rospy.get_param("~imu_topic", "/front/ouster/imu"))
+        self._latest_imu_stamp = None
+
+        if self._direction not in VALID_TRAVEL_DIRECTIONS:
+            rospy.logwarn(
+                "direction '%s' is not in %s, falling back to 'F'",
+                self._direction,
+                VALID_TRAVEL_DIRECTIONS,
+            )
+            self._direction = "F"
+
+        self._pub = rospy.Publisher(
+            "/vehicle/signed_twist",
+            TwistWithCovarianceStamped,
+            queue_size=10,
+        )
+        if self._stamp_from_imu:
+            rospy.Subscriber(
+                self._imu_topic,
+                Imu,
+                self._on_imu,
+                queue_size=10,
+            )
+
+        self._timer = rospy.Timer(
+            rospy.Duration(1.0 / self._publish_rate),
+            self._publish,
+        )
+
+        rospy.loginfo(
+            "Sim speed publisher: %.1f km/h %s, variance=%.3f, rate=%.1f Hz → %s",
+            self._speed_kph,
+            self._direction,
+            self._speed_variance,
+            self._publish_rate,
+            "/vehicle/signed_twist",
+        )
+        if self._stamp_from_imu:
+            rospy.loginfo(
+                "Sim speed timestamps follow IMU topic: %s",
+                self._imu_topic,
+            )
+
+    def _on_imu(self, message):
+        if message.header.stamp != rospy.Time():
+            self._latest_imu_stamp = message.header.stamp
+
+    def _current_speed_mps(self):
+        base = signed_speed_mps(self._speed_kph, self._direction)
+        if self._speed_noise_std > 0.0:
+            base += float(
+                (hash(rospy.Time.now().to_nsec()) % 1000) / 1000.0
+                - 0.5
+            ) * 2.0 * self._speed_noise_std
+        return base
+
+    def _publish(self, _event):
+        if self._stamp_from_imu:
+            if self._latest_imu_stamp is None:
+                return
+            stamp = self._latest_imu_stamp
+        else:
+            stamp = rospy.Time.now()
+
+        speed_mps = self._current_speed_mps()
+
+        msg = TwistWithCovarianceStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self._frame_id
+        msg.twist.twist.linear.x = speed_mps
+        msg.twist.covariance[0] = self._speed_variance
+        self._pub.publish(msg)
+
+
+if __name__ == "__main__":
+    rospy.init_node("sim_speed_publisher")
+    node = SimSpeedPublisher()
+    rospy.spin()

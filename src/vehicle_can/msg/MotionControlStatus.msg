@@ -1,0 +1,26 @@
+std_msgs/Header header
+
+bool enabled
+bool feedback_valid
+bool speed_feedback_valid
+bool steering_feedback_valid
+bool steering_enabled
+uint8 requested_gear
+
+float32 requested_speed_kph
+float32 limited_target_speed_kph
+float32 actual_speed_kph
+float32 speed_error_kph
+float32 throttle_percent
+float32 brake_percent
+
+float32 requested_articulation_angle_deg
+float32 limited_target_articulation_angle_deg
+float32 actual_articulation_angle_deg
+float32 articulation_error_deg
+float32 steering_percent
+
+string speed_state
+string steering_state
+string state
+string fault_reason

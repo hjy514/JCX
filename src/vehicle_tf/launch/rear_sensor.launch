@@ -1,0 +1,21 @@
+<launch>
+  <arg name="sensor_ip" default="192.168.1.201"/>
+  <arg name="local_ip" default="192.168.1.237"/>
+  <arg name="timestamp_mode" default="TIME_FROM_ROS_TIME"/>
+  <arg name="lidar_port" default="8502"/>
+  <arg name="imu_port" default="8503"/>
+  <!-- 与 dual_sensor.launch 的后雷达命名和端口一致；不可重复启动同一设备。 -->
+  <include file="$(find ouster_ros)/launch/sensor.launch">
+    <arg name="sensor_hostname" value="$(arg sensor_ip)"/>
+    <arg name="udp_dest" value="$(arg local_ip)"/>
+    <arg name="timestamp_mode" value="$(arg timestamp_mode)"/>
+    <arg name="ouster_ns" value="rear/ouster"/>
+    <arg name="sensor_frame" value="rear_os_sensor"/>
+    <arg name="lidar_frame" value="rear_os_lidar"/>
+    <arg name="imu_frame" value="rear_os_imu"/>
+    <arg name="point_cloud_frame" value="rear_os_sensor"/>
+    <arg name="lidar_port" value="$(arg lidar_port)"/>
+    <arg name="imu_port" value="$(arg imu_port)"/>
+    <arg name="viz" value="false"/>
+  </include>
+</launch>

@@ -1,0 +1,65 @@
+<launch>
+  <!-- ================================================================
+       无实车仿真测试：模拟车速 + 轮速里程计 + hdl_localization
+       回放后雷达点云/IMU 和 /vehicle/state（铰接角）；可选前 IMU/模拟车速预测。
+       ================================================================ -->
+
+  <!-- ===== 模拟车速参数 ===== -->
+  <arg name="speed_kph" default="3.6" doc="模拟车速 km/h"/>
+  <arg name="direction" default="F" doc="行驶方向: F(前进) / R(后退) / N(空挡)"/>
+  <arg name="speed_variance" default="0.25"/>
+  <arg name="publish_rate" default="20.0"/>
+  <arg name="speed_noise_std" default="0.0" doc="速度噪声标准差 m/s，非零可模拟真实波动"/>
+
+  <!-- ===== 里程计参数 ===== -->
+  <arg name="odom_frame" default="vehicle_odom"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="imu_topic" default="/rear/ouster/imu"/>
+  <arg name="front_imu_topic" default="/front/ouster/imu"/>
+  <arg name="use_odom" default="false"/>
+  <arg name="twist_topic" default="/vehicle/signed_twist"/>
+  <arg name="odom_topic" default="/vehicle/odometry"/>
+
+  <!-- ===== 定位参数 ===== -->
+  <arg name="globalmap_pcd" default="/home/hjy/桌面/JCX/maps/map_2026-07-16_14-54-00/GlobalMap.pcd"/>
+  <arg name="points_topic" default="/rear/ouster/points"/>
+
+  <!-- ===== 步骤1: 模拟车速（替代 CAN 总线） ===== -->
+  <node pkg="vehicle_can"
+        type="sim_speed_publisher"
+        name="sim_speed_publisher"
+        output="screen" if="$(arg use_odom)">
+    <param name="speed_kph" value="$(arg speed_kph)"/>
+    <param name="direction" value="$(arg direction)"/>
+    <param name="speed_variance" value="$(arg speed_variance)"/>
+    <param name="publish_rate" value="$(arg publish_rate)"/>
+    <param name="speed_noise_std" value="$(arg speed_noise_std)"/>
+    <!-- bag 的 Ouster header 可能使用传感器开机时间，而 /clock 使用录包时间。
+         让模拟车速跟随 IMU header，保证 vehicle_odometry 的时间有效性检查通过。 -->
+    <param name="stamp_from_imu" value="true"/>
+    <param name="imu_topic" value="$(arg imu_topic)"/>
+  </node>
+
+  <!-- ===== 步骤2: 轮速里程计（车速 + IMU 角速度 → vehicle_odom → base_link） ===== -->
+  <node pkg="vehicle_can"
+        type="vehicle_odometry_node"
+        name="vehicle_odometry_node"
+        output="screen" if="$(arg use_odom)">
+    <param name="twist_topic" value="$(arg twist_topic)"/>
+    <param name="imu_topic" value="$(arg front_imu_topic)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="odom_frame" value="$(arg odom_frame)"/>
+    <param name="base_frame" value="$(arg base_frame)"/>
+    <param name="publish_tf" value="true"/>
+  </node>
+
+  <!-- ===== 步骤3: hdl_localization 定位（IMU + 轮速全开） ===== -->
+  <include file="$(find hdl_localization)/launch/hdl_localization_ouster.launch">
+    <arg name="points_topic" value="$(arg points_topic)"/>
+    <arg name="imu_topic" value="$(arg imu_topic)"/>
+    <arg name="globalmap_pcd" value="$(arg globalmap_pcd)"/>
+    <arg name="use_imu" value="true"/>
+    <arg name="enable_robot_odometry_prediction" value="$(arg use_odom)"/>
+    <arg name="use_vehicle_odom_tf" value="$(arg use_odom)"/>
+  </include>
+</launch>

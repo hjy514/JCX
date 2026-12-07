@@ -1,0 +1,61 @@
+vehicle_can/src/vehicle_can Python 模块说明
+===============================================
+
+这个目录存放可复用的 Python 功能模块，不是 ROS 可执行节点。
+ROS 节点位于 vehicle_can/scripts，并调用这里的模块。
+
+1. __init__.py
+   作用：定义 vehicle_can Python 包入口。
+   对外提供：Protocol、ProtocolError。
+
+2. protocol.py
+   作用：CAN 接收报文通用解码器。
+   配置：config/vehicle.yaml。
+   功能：按 CAN ID、逻辑通道、字节序和位置解析信号；处理
+         正负数、精度、偏移、枚举值和分段换算。
+   调用者：vehicle_parser_node、vehicle_drive_feedback_node。
+
+3. drive_protocol.py
+   作用：无人驾驶行走、灯光和喇叭控制 CAN 发送编码器。
+   配置：config/drive_control.yaml。
+   功能：校验挡位、转向%、油门%和刹车%；编码灯光/喇叭开关；
+         进行限幅与原始值换算；生成 0x1E5、0x1E6、0x1E7；
+         处理生命计数和失效指令。
+   调用者：vehicle_drive_control_node、vehicle_drive_feedback_node。
+   备注：本模块不直接访问 ROS 或 SocketCAN，便于独立测试报文字节。
+
+4. virtual_vehicle.py
+   作用：完整虚拟测试用的简化车辆模型和CAN3/CAN4组帧器。
+   功能：根据挡位、油门、刹车和转向生成虚拟VCU状态、MCU状态和行走反馈帧。
+   调用者：vehicle_virtual_can_node。
+   备注：不访问ROS或SocketCAN，数值只用于软件链路测试。
+
+5. motion.py
+   作用：车辆运动数学辅助函数。
+   功能：将车速和 F/R/N 方向转成带符号的 m/s；角度归一化；
+         根据线速度、角速度和时间积分平面位姿。
+   调用者：vehicle_parser_node、vehicle_odometry_node、
+         sim_speed_publisher。
+
+主要调用关系
+------------
+
+vehicle_parser_node
+  -> protocol.py（解析车辆状态）
+  -> motion.py（生成带方向车速）
+
+vehicle_drive_feedback_node
+  -> protocol.py（解析 CAN4 行走控制反馈）
+  -> drive_protocol.py（反馈原始值换算）
+
+vehicle_drive_control_node
+  -> drive_protocol.py（校验指令并生成 CAN 报文）
+
+vehicle_odometry_node
+  -> motion.py（积分里程计）
+
+注意
+----
+
+
+*接收解码协议修改 vehicle.yaml；发送控制协议修改 drive_control.yaml。

@@ -1,0 +1,99 @@
+<launch>
+  <arg name="mode" default="sensors" doc="sensors, mapping, localization"/>
+  <arg name="gui" default="true"/>
+  <arg name="rviz" default="true"/>
+  <arg name="enable_ui" default="false"/>
+  <arg name="enable_autonomy" default="false"/>
+  <arg name="urdf_file" default="$(find vehicle_tf)/urdf/rear_lidar.urdf"/>
+  <arg name="truth_urdf_file" default="$(arg urdf_file)"/>
+  <arg name="metadata_file" default="$(find vehicle_tf)/../../ouslidar.json"/>
+  <arg name="rings" default="32"/>
+  <arg name="columns" default="512"/>
+  <arg name="lidar_rate" default="5"/>
+  <arg name="map_file" default=""/>
+  <arg name="use_imu" default="true"/>
+
+  <include file="$(find gazebo_ros)/launch/empty_world.launch">
+    <arg name="world_name" value="$(find vehicle_sim)/worlds/mine_test.world"/>
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="use_sim_time" value="true"/>
+    <arg name="server_required" value="true"/>
+    <arg name="paused" value="false"/>
+  </include>
+  <include file="$(find vehicle_tf)/launch/vehicle_tf.launch">
+    <arg name="urdf_file" value="$(arg urdf_file)"/>
+  </include>
+  <param name="/simulation/front_model"
+    command="$(find vehicle_sim)/scripts/generate_vehicle_sdf front &quot;$(arg truth_urdf_file)&quot; &quot;$(arg metadata_file)&quot; --rings $(arg rings) --columns $(arg columns) --rate $(arg lidar_rate)"/>
+  <param name="/simulation/rear_model"
+    command="$(find vehicle_sim)/scripts/generate_vehicle_sdf rear &quot;$(arg truth_urdf_file)&quot; &quot;$(arg metadata_file)&quot; --rings $(arg rings) --columns $(arg columns) --rate $(arg lidar_rate)"/>
+  <node pkg="gazebo_ros" type="spawn_model" name="spawn_front_vehicle"
+        args="-sdf -param /simulation/front_model -model front_vehicle -z 0.6" output="screen"/>
+  <node pkg="gazebo_ros" type="spawn_model" name="spawn_rear_vehicle"
+        args="-sdf -param /simulation/rear_model -model rear_vehicle -z 0.6" output="screen"/>
+
+  <node pkg="vehicle_sim" type="articulated_plant_node" name="articulated_plant" output="screen" required="true">
+    <param name="truth_urdf_file" value="$(arg truth_urdf_file)"/>
+    <param name="metadata_file" value="$(arg metadata_file)"/>
+    <param name="drive_config" value="$(find vehicle_can)/config/drive_control.yaml"/>
+    <param name="publish_reference_pose" value="$(eval arg('mode') == 'sensors')"/>
+  </node>
+  <node pkg="vehicle_can" type="vehicle_parser_node" name="vehicle_parser_node" output="screen" required="true">
+    <param name="protocol_file" value="$(find vehicle_can)/config/vehicle.yaml"/>
+    <rosparam param="raw_topics">[/simulation/can3/raw, /simulation/can4/raw]</rosparam>
+  </node>
+  <node pkg="vehicle_can" type="vehicle_drive_command_mux_node" name="vehicle_drive_command_mux_node" output="screen" required="true"/>
+  <node pkg="vehicle_can" type="vehicle_motion_controller_node" name="vehicle_motion_controller_node" output="screen" required="true">
+    <param name="config" command="$(find vehicle_sim)/scripts/generate_sim_config motion $(find vehicle_can)/config/motion_control.yaml &quot;$(arg urdf_file)&quot;"/>
+  </node>
+  <node pkg="vehicle_can" type="vehicle_drive_feedback_node" name="vehicle_drive_feedback_node" output="screen" required="true">
+    <param name="raw_topic" value="/simulation/can4/raw"/>
+    <param name="frame_channel" value="can4"/>
+  </node>
+  <node pkg="vehicle_can" type="vehicle_drive_control_node" name="vehicle_drive_control_node" output="screen" required="true">
+    <param name="channel" value="simulation_only"/>
+    <param name="dry_run" value="true"/>
+    <param name="command_topic" value="/vehicle/drive_command/selected"/>
+  </node>
+  <group if="$(arg enable_ui)">
+    <include file="$(find vehicle_can)/launch/vehicle_monitor_ui.launch">
+      <arg name="can3_raw_topic" value="/simulation/can3/raw"/>
+      <arg name="can4_raw_topic" value="/simulation/can4/raw"/>
+    </include>
+  </group>
+
+  <group if="$(eval arg('mode') == 'mapping')">
+    <include file="$(find vehicle_tf)/launch/rear_mapping.launch">
+      <arg name="start_driver" value="false"/>
+      <arg name="start_can" value="false"/>
+      <arg name="start_vehicle_tf" value="false"/>
+    </include>
+    <param name="/liorf/N_SCAN" value="$(arg rings)"/>
+    <param name="/liorf/Horizon_SCAN" value="$(arg columns)"/>
+    <param name="/liorf/downsampleRate" value="1"/>
+    <param name="/liorf/imuRate" value="100.0"/>
+    <param name="/liorf/imuGravity" value="9.81"/>
+    <param name="/liorf/globalMapVisualizationLeafSize" value="0.2"/>
+  </group>
+  <group if="$(eval arg('mode') == 'localization')">
+    <include file="$(find hdl_localization)/launch/hdl_localization_ouster.launch">
+      <arg name="start_vehicle_tf" value="false"/>
+      <arg name="globalmap_pcd" value="$(arg map_file)"/>
+      <arg name="use_imu" value="$(arg use_imu)"/>
+    </include>
+  </group>
+  <group if="$(arg enable_autonomy)">
+    <node pkg="vehicle_sim" type="autonomy_adapter_node" name="simulation_autonomy_adapter" output="screen"/>
+    <node pkg="mine_autonomy" type="route_publisher_node" name="route_publisher_node" output="screen">
+      <param name="route_file" value="$(find vehicle_sim)/config/demo_route.yaml"/>
+    </node>
+    <node pkg="mine_autonomy" type="trajectory_controller_node" name="trajectory_controller_node" output="screen">
+      <param name="config" command="$(find vehicle_sim)/scripts/generate_sim_config trajectory $(find mine_autonomy)/config/trajectory_control.yaml &quot;$(arg urdf_file)&quot;"/>
+    </node>
+  </group>
+  <node pkg="vehicle_sim" type="sim_check_node" name="simulation_check" output="screen" required="true">
+    <param name="mode" value="$(arg mode)"/>
+    <param name="map_file" value="$(arg map_file)"/>
+  </node>
+  <node pkg="rviz" type="rviz" name="simulation_rviz" args="-d $(find vehicle_sim)/rviz/dual_lidar.rviz" if="$(arg rviz)"/>
+</launch>

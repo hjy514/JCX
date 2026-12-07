@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Track a trajectory and publish speed/articulation targets only."""
+
+import math
+import os
+import threading
+
+import rospy
+import rospkg
+import yaml
+from nav_msgs.msg import Odometry
+from std_srvs.srv import SetBool, SetBoolResponse
+
+from mine_autonomy.msg import Trajectory, TrajectoryControlStatus
+from mine_autonomy.route import RouteWaypoint
+from mine_autonomy.trajectory_control import (
+    PurePursuitTrajectoryController,
+    TrajectoryControlError,
+    TrajectoryControllerConfig,
+    VehiclePose,
+)
+from vehicle_can.msg import MotionControlCommand, VehicleState
+
+
+def _yaw_from_quaternion(quaternion):
+    norm = math.sqrt(
+        quaternion.x * quaternion.x
+        + quaternion.y * quaternion.y
+        + quaternion.z * quaternion.z
+        + quaternion.w * quaternion.w
+    )
+    if norm < 1.0e-9:
+        raise TrajectoryControlError("odometry quaternion has zero norm")
+    x = quaternion.x / norm
+    y = quaternion.y / norm
+    z = quaternion.z / norm
+    w = quaternion.w / norm
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+class TrajectoryControllerNode:
+    def __init__(self):
+        package_path = rospkg.RosPack().get_path("mine_autonomy")
+        config_path = rospy.get_param(
+            "~config",
+            os.path.join(package_path, "config", "trajectory_control.yaml"),
+        )
+        with open(config_path, "r", encoding="utf-8") as stream:
+            document = yaml.safe_load(stream) or {}
+        topics = document.get("topics", {})
+        runtime = document.get("runtime", {})
+        geometry = document.get("vehicle_geometry", {})
+        control = document.get("control", {})
+
+        self._config = TrajectoryControllerConfig(
+            front_length_m=float(geometry.get("front_length_m", 1.8)),
+            rear_length_m=float(geometry.get("rear_length_m", 1.8)),
+            maximum_articulation_angle_deg=float(
+                geometry.get("maximum_articulation_angle_deg", 38.0)
+            ),
+            lookahead_minimum_m=float(control.get("lookahead_minimum_m", 1.5)),
+            lookahead_maximum_m=float(control.get("lookahead_maximum_m", 4.0)),
+            lookahead_speed_gain_s=float(
+                control.get("lookahead_speed_gain_s", 0.6)
+            ),
+            goal_tolerance_m=float(control.get("goal_tolerance_m", 0.5)),
+            slowdown_distance_m=float(control.get("slowdown_distance_m", 3.0)),
+            minimum_tracking_speed_kph=float(
+                control.get("minimum_tracking_speed_kph", 0.8)
+            ),
+            maximum_lateral_error_m=float(
+                control.get("maximum_lateral_error_m", 2.0)
+            ),
+        )
+        self._controller = PurePursuitTrajectoryController(self._config)
+        self._rate_hz = float(runtime.get("control_rate_hz", 20.0))
+        self._pose_timeout = float(runtime.get("pose_timeout_sec", 0.3))
+        self._vehicle_state_timeout = float(
+            runtime.get("vehicle_state_timeout_sec", 0.3)
+        )
+        self._enabled = bool(runtime.get("enabled_at_startup", False))
+        if self._rate_hz <= 0.0 or self._pose_timeout <= 0.0:
+            raise ValueError("controller rate and pose timeout must be positive")
+        if self._vehicle_state_timeout <= 0.0:
+            raise ValueError("vehicle-state timeout must be positive")
+
+        trajectory_topic = topics.get("trajectory", "/planning/trajectory")
+        odometry_topic = topics.get("odometry", "/localization/odometry")
+        vehicle_state_topic = topics.get("vehicle_state", "/vehicle/state")
+        command_topic = topics.get(
+            "motion_command", "/vehicle/motion_control/command"
+        )
+        status_topic = topics.get(
+            "status", "/control/trajectory_control/status"
+        )
+
+        self._lock = threading.RLock()
+        self._trajectory = None
+        self._trajectory_points = None
+        self._odometry = None
+        self._odometry_time = None
+        self._vehicle_state = None
+        self._vehicle_state_time = None
+        self._last_closest_index = None
+
+        self._command_publisher = rospy.Publisher(
+            command_topic, MotionControlCommand, queue_size=10
+        )
+        self._status_publisher = rospy.Publisher(
+            status_topic, TrajectoryControlStatus, queue_size=10
+        )
+        self._trajectory_subscriber = rospy.Subscriber(
+            trajectory_topic, Trajectory, self._on_trajectory, queue_size=1
+        )
+        self._odometry_subscriber = rospy.Subscriber(
+            odometry_topic, Odometry, self._on_odometry, queue_size=10
+        )
+        self._vehicle_state_subscriber = rospy.Subscriber(
+            vehicle_state_topic, VehicleState, self._on_vehicle_state, queue_size=10
+        )
+        self._enable_service = rospy.Service(
+            "~set_enabled", SetBool, self._on_set_enabled
+        )
+        self._timer = rospy.Timer(
+            rospy.Duration(1.0 / self._rate_hz), self._on_timer
+        )
+        rospy.logwarn(
+            "Trajectory target generator ready; enabled=%s, command=%s. "
+            "Vehicle geometry remains a preliminary value.",
+            self._enabled,
+            command_topic,
+        )
+
+    def _on_trajectory(self, message):
+        try:
+            if not message.header.frame_id:
+                raise TrajectoryControlError("trajectory frame_id is empty")
+            if len(message.points) < 2:
+                raise TrajectoryControlError(
+                    "trajectory must contain at least two points"
+                )
+            converted = []
+            for point in message.points:
+                converted.append(
+                    RouteWaypoint(
+                        x=float(point.pose.position.x),
+                        y=float(point.pose.position.y),
+                        speed_kph=float(point.target_speed_kph),
+                        gear=int(point.gear),
+                        stop=bool(point.stop),
+                        yaw=_yaw_from_quaternion(point.pose.orientation),
+                        curvature=float(point.curvature),
+                    )
+                )
+        except (TrajectoryControlError, TypeError, ValueError) as error:
+            rospy.logerr("Rejected trajectory: %s", error)
+            return
+        with self._lock:
+            self._trajectory = message
+            self._trajectory_points = converted
+            self._last_closest_index = None
+        rospy.loginfo(
+            "Accepted trajectory: frame=%s, points=%d, loop=%s",
+            message.header.frame_id,
+            len(converted),
+            message.loop,
+        )
+
+    def _on_odometry(self, message):
+        with self._lock:
+            self._odometry = message
+            self._odometry_time = rospy.Time.now()
+
+    def _on_vehicle_state(self, message):
+        with self._lock:
+            self._vehicle_state = message
+            self._vehicle_state_time = rospy.Time.now()
+
+    def _on_set_enabled(self, request):
+        with self._lock:
+            self._enabled = bool(request.data)
+            if not self._enabled:
+                self._last_closest_index = None
+        state = "enabled" if request.data else "disabled"
+        rospy.logwarn("Trajectory controller %s by service request", state)
+        return SetBoolResponse(success=True, message=state)
+
+    @staticmethod
+    def _disabled_command(now, reason):
+        command = MotionControlCommand()
+        command.header.stamp = now
+        command.header.frame_id = reason
+        command.enable = False
+        command.gear = MotionControlCommand.GEAR_NEUTRAL
+        command.target_speed_kph = 0.0
+        command.steering_enable = False
+        command.target_articulation_angle_deg = 0.0
+        return command
+
+    @staticmethod
+    def _enabled_command(now, output):
+        command = MotionControlCommand()
+        command.header.stamp = now
+        command.header.frame_id = "trajectory_controller"
+        command.enable = True
+        command.gear = output.gear
+        command.target_speed_kph = output.target_speed_kph
+        command.steering_enable = not output.reached_goal
+        command.target_articulation_angle_deg = (
+            output.target_articulation_angle_deg
+        )
+        return command
+
+    def _publish_status(
+        self,
+        now,
+        state,
+        fault="",
+        output=None,
+        trajectory_valid=False,
+        pose_valid=False,
+        vehicle_state_valid=False,
+        actual_angle=0.0,
+    ):
+        status = TrajectoryControlStatus()
+        status.header.stamp = now
+        status.header.frame_id = "base_link"
+        status.enabled = self._enabled
+        status.trajectory_valid = trajectory_valid
+        status.pose_valid = pose_valid
+        status.vehicle_state_valid = vehicle_state_valid
+        status.state = state
+        status.fault_reason = fault
+        status.actual_articulation_angle_deg = actual_angle
+        if output is not None:
+            status.reached_goal = output.reached_goal
+            status.closest_index = output.closest_index
+            status.target_index = output.target_index
+            status.lateral_error_m = output.lateral_error_m
+            status.heading_error_rad = output.heading_error_rad
+            status.lookahead_distance_m = output.lookahead_distance_m
+            status.remaining_distance_m = output.remaining_distance_m
+            status.target_articulation_angle_deg = (
+                output.target_articulation_angle_deg
+            )
+            status.target_speed_kph = output.target_speed_kph
+        self._status_publisher.publish(status)
+
+    def _fail(
+        self,
+        now,
+        reason,
+        state="FAULT",
+        trajectory_valid=False,
+        pose_valid=False,
+        vehicle_state_valid=False,
+    ):
+        self._command_publisher.publish(self._disabled_command(now, state.lower()))
+        self._publish_status(
+            now,
+            state,
+            reason,
+            trajectory_valid=trajectory_valid,
+            pose_valid=pose_valid,
+            vehicle_state_valid=vehicle_state_valid,
+        )
+        if state != "DISABLED":
+            rospy.logwarn_throttle(1.0, "Trajectory control disabled: %s", reason)
+
+    def _on_timer(self, _event):
+        now = rospy.Time.now()
+        with self._lock:
+            enabled = self._enabled
+            trajectory = self._trajectory
+            points = self._trajectory_points
+            odometry = self._odometry
+            odometry_time = self._odometry_time
+            vehicle_state = self._vehicle_state
+            vehicle_state_time = self._vehicle_state_time
+            previous = self._last_closest_index
+
+        if not enabled:
+            return self._fail(now, "controller is not enabled", "DISABLED")
+        if trajectory is None or points is None:
+            return self._fail(now, "trajectory missing")
+        if odometry is None or odometry_time is None:
+            return self._fail(now, "localization odometry missing", trajectory_valid=True)
+        pose_age = (now - odometry_time).to_sec()
+        if pose_age < 0.0 or pose_age > self._pose_timeout:
+            return self._fail(now, "localization odometry stale", trajectory_valid=True)
+        if odometry.header.frame_id != trajectory.header.frame_id:
+            return self._fail(
+                now,
+                "trajectory frame {} does not match odometry frame {}".format(
+                    trajectory.header.frame_id, odometry.header.frame_id
+                ),
+                trajectory_valid=True,
+            )
+        if vehicle_state is None or vehicle_state_time is None:
+            return self._fail(
+                now,
+                "vehicle state missing",
+                trajectory_valid=True,
+                pose_valid=True,
+            )
+        state_age = (now - vehicle_state_time).to_sec()
+        if state_age < 0.0 or state_age > self._vehicle_state_timeout:
+            return self._fail(
+                now,
+                "vehicle state stale",
+                trajectory_valid=True,
+                pose_valid=True,
+            )
+        if not vehicle_state.signed_speed_valid:
+            return self._fail(
+                now,
+                "signed vehicle speed invalid",
+                trajectory_valid=True,
+                pose_valid=True,
+            )
+        try:
+            pose = VehiclePose(
+                x=float(odometry.pose.pose.position.x),
+                y=float(odometry.pose.pose.position.y),
+                yaw=_yaw_from_quaternion(odometry.pose.pose.orientation),
+            )
+            output = self._controller.compute(
+                points,
+                pose,
+                float(vehicle_state.signed_speed_mps),
+                loop=bool(trajectory.loop),
+                previous_closest_index=previous,
+            )
+        except (TrajectoryControlError, TypeError, ValueError) as error:
+            return self._fail(
+                now,
+                str(error),
+                trajectory_valid=True,
+                pose_valid=True,
+                vehicle_state_valid=True,
+            )
+
+        with self._lock:
+            self._last_closest_index = output.closest_index
+        self._command_publisher.publish(self._enabled_command(now, output))
+        state = "GOAL_REACHED" if output.reached_goal else "TRACKING"
+        self._publish_status(
+            now,
+            state,
+            output=output,
+            trajectory_valid=True,
+            pose_valid=True,
+            vehicle_state_valid=True,
+            actual_angle=(
+                float(vehicle_state.articulation_angle_deg)
+                if vehicle_state.articulation_angle_valid
+                else 0.0
+            ),
+        )
+
+
+if __name__ == "__main__":
+    rospy.init_node("trajectory_controller_node")
+    try:
+        TrajectoryControllerNode()
+        rospy.spin()
+    except (
+        OSError,
+        TrajectoryControlError,
+        ValueError,
+        yaml.YAMLError,
+        rospkg.ResourceNotFound,
+    ) as error:
+        rospy.logfatal("Cannot start trajectory controller: %s", error)
+        raise SystemExit(1)

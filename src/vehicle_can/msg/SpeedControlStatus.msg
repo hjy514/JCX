@@ -1,0 +1,13 @@
+std_msgs/Header header
+
+bool enabled
+bool feedback_valid
+uint8 requested_gear
+float32 requested_speed_kph
+float32 limited_target_speed_kph
+float32 actual_speed_kph
+float32 error_kph
+float32 throttle_percent
+float32 brake_percent
+string state
+string fault_reason

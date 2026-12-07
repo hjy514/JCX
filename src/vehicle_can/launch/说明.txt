@@ -1,0 +1,18 @@
+drive_control.launch    这个是电脑给车辆vcu发送命令
+
+vehicle_monitor_ui.launch   独立只读监控界面，只订阅现有ROS话题，不接收/发送CAN。
+先启动can3_can4.launch，再在另一个终端启动该launch。
+
+virtual_vehicle_test.launch   无CAN设备的完整虚拟测试。
+自动启动虚拟CAN3/4、原有解析、dry-run发送节点和UI。
+不得与can3_can4.launch同时运行。
+
+multi_can_receivers.launch   这个是多路can的启动
+
+sim_localization_test.launch    这个是虚拟测试用的  这个不用管
+
+vcu_mcu_can.launch     这个是值启动vcu和mcu的   也不用管    只需要使用这个multi....这个launch就行
+
+vcu_mcu_can.launch   这个是但个节点的启动   不用管
+
+vcu_mcu_can.launch   这个是车辆里程计的节点  不用单独进行启动   我加进去一键启动定位里面了

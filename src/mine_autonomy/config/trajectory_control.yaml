@@ -1,0 +1,28 @@
+topics:
+  trajectory: /planning/trajectory
+  odometry: /localization/odometry
+  vehicle_state: /vehicle/state
+  motion_command: /vehicle/motion_control/command
+  status: /control/trajectory_control/status
+
+runtime:
+  control_rate_hz: 20.0
+  pose_timeout_sec: 0.3
+  vehicle_state_timeout_sec: 0.3
+  # 必须通过 /trajectory_controller_node/set_enabled 显式开启。
+  enabled_at_startup: false
+
+# 全部是仿真初值。实车前必须换成铰接点到前/后车桥的实测尺寸。
+vehicle_geometry:
+  front_length_m: 1.8
+  rear_length_m: 1.8
+  maximum_articulation_angle_deg: 35.0
+
+control:
+  lookahead_minimum_m: 1.5
+  lookahead_maximum_m: 4.0
+  lookahead_speed_gain_s: 0.6
+  goal_tolerance_m: 0.5
+  slowdown_distance_m: 3.0
+  minimum_tracking_speed_kph: 0.8
+  maximum_lateral_error_m: 2.0
