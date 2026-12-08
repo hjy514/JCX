@@ -16,6 +16,7 @@
     <arg name="point_cloud_frame" value="rear_os_sensor"/>
     <arg name="lidar_port" value="$(arg lidar_port)"/>
     <arg name="imu_port" value="$(arg imu_port)"/>
+    <arg name="lidar_mode" value="1024x20"/> <!--雷达帧数有关的参数，-->
     <arg name="viz" value="false"/>
   </include>
 </launch>

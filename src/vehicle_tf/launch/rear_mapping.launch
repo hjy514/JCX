@@ -2,6 +2,7 @@
   <arg name="start_driver" default="true"/>
   <arg name="start_vehicle_tf" default="true"/>
   <arg name="start_can" default="true"/>
+  <arg name="viz" default="false"/>
   <arg name="use_vehicle_odom_tf" default="false"/>
   <arg name="sensor_ip" default="192.168.1.201"/>
   <arg name="local_ip" default="192.168.1.237"/>
@@ -48,4 +49,6 @@
   </include>
   <node pkg="vehicle_tf" type="start_rear_mapping" name="start_rear_mapping"
         output="screen" required="true"/>
+  <node if="$(arg viz)" pkg="rviz" type="rviz" name="mapping_rviz"
+        args="-d $(find vehicle_tf)/rviz/mapping.rviz" output="screen"/>
 </launch>
